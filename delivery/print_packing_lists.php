@@ -16,6 +16,7 @@ $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/db.php';
+require_once __DIR__ . '/barcode.php';
 requireLogin();
 
 $db = getDB();
@@ -120,8 +121,14 @@ $today = date('M j, Y');
                 0 0 0 calc(0.5in / var(--z) + 1px) #bbb;
   }
   @media screen { body { background: #e6e6e6; } }
+  /* Title, order badge and order barcode share one row, the badge centred
+     between the other two; the barcode is what the label station (label/)
+     scans to print this client's address label. */
+  .list-head { display: flex; align-items: flex-start; gap: 0.25in; }
+  .list-head .title { flex: 0 1 auto; min-width: 0; }
+  .list-head .barcode { flex: 0 0 auto; }
   .order-badge {
-    float: right; border: 2px solid #000; padding: 6px 12px;
+    flex: 0 0 auto; margin: 0 auto; border: 2px solid #000; padding: 6px 12px;
     font-size: 12pt; font-weight: 800; font-family: 'Courier New', monospace;
     letter-spacing: 1px;
   }
@@ -131,7 +138,6 @@ $today = date('M j, Y');
     border: 1px solid #444; border-radius: 6px; padding: 8px 12px;
     margin: 10px 0 14px; font-size: 11pt;
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 18px;
-    clear: both;
   }
   .client-info .lbl {
     font-size: 9pt; color: #555; text-transform: uppercase;
@@ -239,10 +245,15 @@ $today = date('M j, Y');
     $scans = $b['scans'];
   ?>
     <div class="page">
-      <div class="order-badge">ORDER #<?= (int)$order['id'] ?></div>
-      <h1>Packing &amp; Delivery List</h1>
-      <div class="subhead">
-        <?= htmlspecialchars($today) ?> · Pack the items below for this client.
+      <div class="list-head">
+        <div class="title">
+          <h1>Packing &amp; Delivery List</h1>
+          <div class="subhead">
+            <?= htmlspecialchars($today) ?> · Pack the items below for this client.
+          </div>
+        </div>
+        <div class="order-badge">ORDER #<?= (int)$order['id'] ?></div>
+        <?= code128Svg((string)(int)$order['id'], 1.6, 0.45) ?>
       </div>
 
       <div class="client-info">
