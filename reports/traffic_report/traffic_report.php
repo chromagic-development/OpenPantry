@@ -19,6 +19,7 @@ $GLOBALS['FS_PREFIX'] = '../../';
 require_once __DIR__ . '/../../common.php';
 require_once __DIR__ . '/../../auth.php';
 require_once __DIR__ . '/../../delivery/db.php'; // picklistDB(): the shared picklist.db handle
+require_once __DIR__ . '/../trend_lib.php';     // rptLinearFit(), rptTrendChangeHtml()
 requireLogin();
 
 date_default_timezone_set('America/New_York');
@@ -146,6 +147,83 @@ foreach ($byDate as $info) {
     foreach ($inHours as $s => $c) $slotTotal[$dow][$s] = ($slotTotal[$dow][$s] ?? 0) + $c;
 }
 
+// ---- daily totals by weekday and their linear trends --------------------
+// One point per operating day: every client order placed that date, stragglers
+// after closing included. Closed days are left out rather than plotted as
+// zeros. Each weekday gets its own series and trend, because the gap between
+// weekdays (a Tuesday serves about three times a Monday) dwarfs any change
+// over time and would swamp a single combined trend line.
+// x is calendar days since the Start Date on every chart, so slopes compare
+// directly across weekdays and the charts share one time axis.
+$startDay = new DateTime($dateStart, $local);
+$rangeDays = (int)$startDay->diff(new DateTime($dateEnd, $local))->format('%r%a');
+$dailyByDow = [];   // [dow] => list of x (days since start), y (clients), date (Y-m-d)
+ksort($byDate);
+foreach ($byDate as $d => $info) {
+    $inHours = array_intersect_key($info['slots'], $openSlots[$info['dow']] ?? []);
+    if (array_sum($inHours) < TR_MIN_DAY_ORDERS) continue;
+    $dailyByDow[$info['dow']][] = [
+        'x'    => (int)$startDay->diff(new DateTime($d, $local))->format('%r%a'),
+        'y'    => array_sum($info['slots']),
+        'date' => $d,
+    ];
+}
+
+// Each weekday's trend comes from rptLinearFit() (reports/trend_lib.php):
+// least squares y = m·x + b with R² for how much of that weekday's
+// day-to-day variation the line explains. Needs TR_MIN_TREND_DAYS days: two
+// points always fit a line perfectly (R² = 1), which says nothing.
+define('TR_MIN_TREND_DAYS', 3);
+
+// The total change a trend line shows over its days, as the headline above a
+// chart. $unit names what y counts ("clients", "adjusted clients").
+function trTrendChangeHtml(array $t, DateTime $startDay, string $unit): string {
+    $day = function (int $x) use ($startDay) { return (clone $startDay)->modify("+{$x} days")->format('M j'); };
+    return rptTrendChangeHtml($t, 'typical daily traffic', $unit . ' a day', $day($t['x0']), $day($t['x1']));
+}
+
+// One chart per scheduled weekday that had any operating day in the range.
+$dailyCharts = [];
+foreach (array_keys(TR_HOURS) as $dow) {
+    if (empty($dailyByDow[$dow])) continue;
+    $pts = $dailyByDow[$dow];
+    $dailyCharts[] = [
+        'dow'    => $dow,
+        'day'    => $dayNames[$dow],
+        'points' => $pts,
+        'mean'   => round(array_sum(array_column($pts, 'y')) / count($pts), 1),
+        'trend'  => rptLinearFit($pts, TR_MIN_TREND_DAYS),
+    ];
+}
+
+// ---- one combined, weekday-adjusted series --------------------------------
+// To put every weekday on one chart without the Tuesday-vs-Monday zig-zag,
+// each day is rescaled by how its weekday runs on average:
+//   adjusted = clients × (typical day ÷ that weekday's average)
+// where the typical day is the mean of the weekday averages (each weekday
+// weighted equally, however many of it fell in the range). A Tuesday 10%
+// above the Tuesday average and a Monday 10% above the Monday average both
+// plot 10% above the typical day. Scaling (rather than subtracting a
+// difference) also suits the data: busier weekdays swing by proportionally
+// more clients. One trend is then fitted through all the adjusted days.
+$weekdayMeans = [];
+foreach ($dailyCharts as $dc) if ($dc['mean'] > 0) $weekdayMeans[$dc['dow']] = array_sum(array_column($dc['points'], 'y')) / count($dc['points']);
+$typicalDay = $weekdayMeans ? array_sum($weekdayMeans) / count($weekdayMeans) : 0;
+$adjPoints = [];   // each: x, y (adjusted), raw (actual clients), dow
+foreach ($dailyByDow as $dow => $pts) {
+    if (empty($weekdayMeans[$dow])) continue;
+    foreach ($pts as $p) {
+        $adjPoints[] = [
+            'x'    => $p['x'],
+            'y'    => round($p['y'] * $typicalDay / $weekdayMeans[$dow], 1),
+            'raw'  => $p['y'],
+            'wavg' => round($weekdayMeans[$dow], 1),
+        ];
+    }
+}
+usort($adjPoints, function ($a, $b) { return $a['x'] <=> $b['x']; });
+$adjTrend = rptLinearFit($adjPoints, TR_MIN_TREND_DAYS);
+
 // Label a half-hour slot compactly for the axis ("10:30a") and fully for the
 // tooltip / table ("10:30–11:00 AM").
 function trSlotShort(int $s): string {
@@ -234,8 +312,18 @@ renderNav('traffic');
   .lede { font-size:.9rem; color:#555; line-height:1.5; }
   .lede strong { color:var(--brown); }
   table.data td.day { font-weight:700; color:var(--brown); }
+  .daily-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:18px 24px; }
+  .daily-day h3 { margin:0 0 2px; font-size:1rem; color:var(--brown); }
+  .daily-stats { font-size:.8rem; color:#555; line-height:1.5; }
+  .daily-stats strong { color:var(--brown); }
+  .trend-change { font-size:.9rem; margin:2px 0 4px; color:#333; }
+  .trend-change strong { font-size:1.05rem; }
+  .trend-change.up strong { color:#5E7F1C; }
+  .trend-change.down strong { color:#B5452B; }
+  .trend-change span { font-size:.8rem; color:#777; }
   @media print {
     .site-header, nav.subnav, .filter-card, .btn, form { display:none; }
+    .daily-day { break-inside:avoid; }
   }
 </style>
 
@@ -328,6 +416,57 @@ renderNav('traffic');
     </p>
   </div>
 
+  <div class="card">
+    <h2>📈 Daily Clients</h2>
+    <p class="lede" style="margin-bottom:10px;">
+      Each point is the <strong>total number of client orders</strong> on one operating day
+      between <?= htmlspecialchars(date('M j, Y', strtotime($dateStart))) ?> and
+      <?= htmlspecialchars(date('M j, Y', strtotime($dateEnd))) ?>; days the pantry was closed are left out.
+      The dashed lines are least-squares linear trends: in each formula <em>x</em> is days since the
+      Start Date and <em>y</em> is clients that day. R² is the share of the ups and downs the trend
+      explains (0 to 1) — a low R² with a small slope just means traffic is steady.
+    </p>
+
+    <?php if ($adjPoints): ?>
+    <div class="daily-day" style="margin-bottom:22px;">
+      <h3>All Weekdays, Adjusted for Weekday</h3>
+      <?php if ($adjTrend !== null) echo trTrendChangeHtml($adjTrend, $startDay, 'adjusted clients'); ?>
+      <div class="daily-stats">
+        Traffic differs far more between weekdays than it changes from week to week, so each day is
+        rescaled by its weekday's average before plotting: a Tuesday 10% above the usual Tuesday and a
+        Monday 10% above the usual Monday both plot 10% above a <strong>typical day of
+        <?= number_format($typicalDay, 1) ?> clients</strong> (the average of the weekday averages).
+        Hover a point for the actual count.
+        <?php if ($adjTrend !== null): ?>
+          <br><strong><?= htmlspecialchars($adjTrend['formula']) ?></strong> · R² = <?= number_format($adjTrend['r2'], 3) ?>
+          · <?= ($adjTrend['m'] >= 0 ? '+' : '−') . number_format(abs($adjTrend['m'] * 7), 1) ?> clients per typical day, per week
+        <?php endif; ?>
+      </div>
+      <div class="chart-wrap" style="height:300px; padding:4px 0;"><canvas id="dailyChartAll"></canvas></div>
+    </div>
+    <?php endif; ?>
+
+    <h3 style="margin:0 0 8px; font-size:1rem; color:var(--brown);">By Weekday</h3>
+    <div class="daily-grid">
+      <?php foreach ($dailyCharts as $i => $dc): $t = $dc['trend']; ?>
+      <div class="daily-day">
+        <h3><?= htmlspecialchars($dc['day']) ?></h3>
+        <?php if ($t !== null) echo trTrendChangeHtml($t, $startDay, 'clients'); ?>
+        <div class="daily-stats">
+          <?= count($dc['points']) ?> day<?= count($dc['points']) === 1 ? '' : 's' ?> · avg <?= $dc['mean'] ?> clients
+          <?php if ($t !== null): ?>
+            <br><strong><?= htmlspecialchars($t['formula']) ?></strong> · R² = <?= number_format($t['r2'], 3) ?>
+            · <?= ($t['m'] >= 0 ? '+' : '−') . number_format(abs($t['m'] * 7), 1) ?> clients per week
+          <?php else: ?>
+            <br>Too few days for a trend (needs <?= TR_MIN_TREND_DAYS ?>).
+          <?php endif; ?>
+        </div>
+        <div class="chart-wrap" style="height:240px; padding:4px 0;"><canvas id="dailyChart<?= $i ?>"></canvas></div>
+      </div>
+      <?php endforeach; ?>
+    </div>
+  </div>
+
   <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
   <script>
   (function() {
@@ -392,6 +531,92 @@ renderNav('traffic');
                grid:{ color:'#F0EBD8' }, ticks:{ font:{size:11} } }
         }
       }
+    });
+  })();
+
+  // Daily Clients: the combined weekday-adjusted chart, then one chart per
+  // weekday, each with its own trend. All share the full date range on x so
+  // they line up.
+  (function() {
+    var charts    = <?= json_encode($dailyCharts) ?>;
+    var adjPoints = <?= json_encode($adjPoints) ?>;
+    var adjTrend  = <?= json_encode($adjTrend) ?>;
+    var rangeDays = <?= json_encode(max(0, $rangeDays)) ?>;
+    var start  = <?= json_encode($dateStart) ?>.split('-').map(Number);
+    var mon = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    var dow = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    // x is whole days since the Start Date; build the date in UTC so a DST
+    // change inside the range can't shift a label by a day.
+    function dayOf(x) { return new Date(Date.UTC(start[0], start[1] - 1, start[2] + Math.round(x))); }
+    function shortDate(x) { var d = dayOf(x); return mon[d.getUTCMonth()] + ' ' + d.getUTCDate(); }
+    function longDate(x) {
+      var d = dayOf(x);
+      return dow[d.getUTCDay()] + ' ' + mon[d.getUTCMonth()] + ' ' + d.getUTCDate() + ', ' + d.getUTCFullYear();
+    }
+
+    // points: [{x, y, ...}] sorted by x; trend: rptLinearFit() result or null;
+    // pointLines(p): tooltip lines for one point.
+    function drawDaily(canvasId, points, trend, yTitle, maxTicks, pointLines) {
+      var datasets = [{
+        label: 'Clients per day',
+        data: points.map(function(p) { return { x: p.x, y: p.y }; }),
+        borderColor: '#8BAF3A', backgroundColor: '#8BAF3A',
+        borderWidth: 2, pointRadius: 3, pointHoverRadius: 5, tension: 0
+      }];
+      if (trend) {
+        datasets.push({
+          label: 'Trend',
+          data: [ { x: trend.x0, y: trend.m * trend.x0 + trend.b },
+                  { x: trend.x1, y: trend.m * trend.x1 + trend.b } ],
+          borderColor: '#6B4C11', backgroundColor: '#6B4C11',
+          borderWidth: 2, borderDash: [6, 4], pointRadius: 0, pointHoverRadius: 0
+        });
+      }
+
+      new Chart(document.getElementById(canvasId), {
+        type: 'line',
+        data: { datasets: datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'nearest', intersect: false, axis: 'x' },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              filter: function(c) { return c.datasetIndex === 0; },
+              callbacks: {
+                title: function(c) { return c.length ? longDate(c[0].parsed.x) : ''; },
+                label: function(c) {
+                  var lines = pointLines(points[c.dataIndex]);
+                  if (trend) lines.push('Trend: ' + (trend.m * c.parsed.x + trend.b).toFixed(1));
+                  return lines;
+                }
+              }
+            }
+          },
+          scales: {
+            x: { type: 'linear', min: 0, max: rangeDays,
+                 grid: { color: '#F0EBD8' },
+                 ticks: { font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: maxTicks, precision: 0,
+                          callback: function(v) { return shortDate(v); } } },
+            y: { beginAtZero: true,
+                 title: { display: true, text: yTitle, color: '#6B4C11', font: { size: 11, weight: 'bold' } },
+                 grid: { color: '#F0EBD8' }, ticks: { font: { size: 11 }, precision: 0 } }
+          }
+        }
+      });
+    }
+
+    if (adjPoints.length) {
+      drawDaily('dailyChartAll', adjPoints, adjTrend, 'Adjusted clients', 12, function(p) {
+        return [p.y + ' adjusted',
+                p.raw + ' actual clients (this weekday averages ' + p.wavg + ')'];
+      });
+    }
+    charts.forEach(function(dc, i) {
+      drawDaily('dailyChart' + i, dc.points, dc.trend, 'Total clients', 7, function(p) {
+        return [p.y + ' clients'];
+      });
     });
   })();
   </script>

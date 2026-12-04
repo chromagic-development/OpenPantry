@@ -28,6 +28,7 @@ require_once __DIR__ . '/../../auth.php';
 require_once __DIR__ . '/../../event/event_types.php';
 require_once __DIR__ . '/../../lookup.php';      // storeLabelSql()
 require_once __DIR__ . '/../../delivery/db.php'; // picklistDB(): the shared picklist.db handle
+require_once __DIR__ . '/../trend_lib.php';     // rptLinearFit(), rptTrendChangeHtml()
 requireLogin();
 $db = getDB();
 
@@ -464,6 +465,29 @@ $unscannedDays = (int)$unscannedStmt->fetchColumn();
 $estLbs   = $totLbs + $totProtLbs + $totPkgLbs + $totEach * $lbPerItem;
 $estMeals = $lbPerMeal > 0 ? (int)round($estLbs / $lbPerMeal) : 0;
 
+// ── Monthly food trend ────────────────────────────────────────────────────
+// A least-squares line through each month's estimated total pounds (the
+// stacked bar's height), with the total change it shows from the first month
+// fitted to the last. Only complete calendar months inside the date range
+// count: a range that starts on the 15th or ends today would otherwise feed
+// the line a half month that reads as a collapse. Months with no pounds at all
+// are left out too — that is a gap in the scan record (before scanning began,
+// or a month nobody scanned), not a month the pantry gave away nothing.
+// x is the month's position on the chart (0 = first month shown), so the
+// slope is pounds per month.
+define('IR_MIN_TREND_MONTHS', 3);
+$mTotalLbs = [];
+foreach ($months as $m) $mTotalLbs[$m] = $mLbs[$m] + $mProt[$m] + $mPkg[$m] + $mEach[$m] * $lbPerItem;
+$monthTrendPts = [];
+$monthsPartial = $monthsEmpty = 0;
+foreach ($months as $i => $m) {
+    $first = $m . '-01';
+    if ($first < $dateStart || date('Y-m-t', strtotime($first)) > $dateEnd) { $monthsPartial++; continue; }
+    if ($mTotalLbs[$m] <= 0) { $monthsEmpty++; continue; }
+    $monthTrendPts[] = ['x' => $i, 'y' => $mTotalLbs[$m]];
+}
+$monthTrend = rptLinearFit($monthTrendPts, IR_MIN_TREND_MONTHS);
+
 // ── Top items ─────────────────────────────────────────────────────────────
 // One row per generic name. An item is called produce when most of its scans
 // were produce scans — either weighed (kind='produce') or a produce PLU sold by
@@ -595,25 +619,40 @@ $protN = array_slice($protN, 0, 15);
 // home cans and boxes, not pounds of can. Rows with no counted scans are
 // skipped so a stray weighed row cannot draw a zero-length bar.
 //
-// Two adjustments to the count. Raisins and dried cranberries count at a tenth
+// Three adjustments to the count. Raisins and dried cranberries count at a tenth
 // of what was scanned. Mac and cheese in all its spellings (and shells and
 // cheese) is counted on the Pasta bar rather than as its own; canned macaroni
-// and macaroni salad are not mac and cheese and keep their own rows.
+// and macaroni salad are not mac and cheese and keep their own rows. Butter
+// Salted, Butter Unsalted and Butter Plant-Based share one Butter bar (with
+// plain Butter); Peanut Butter, Butter Crackers and the like keep their own.
+// Those three are the counter's butter, handed out and scanned by the stick, so
+// they count at a quarter: four sticks make one package of butter. Plain
+// Butter is scanned from a store package's own UPC and already counts as one.
 //
 // The Unidentified placeholder is left off: it is many different unnamed
 // products under one name, so its bar says nothing about what was handed out
 // (and would top the chart). Its items still count in the totals elsewhere.
 $pkgTenthRe   = '/\braisins\b|\bdried cranberr(?:y|ies)\b/i';   // not Raisin Bran
-$pkgAsPastaRe = '/\b(?:mac|macaroni|shells) (?:and|&) cheese\b/i';
+$pkgAsPastaRe  = '/\b(?:mac|macaroni|shells) (?:and|&) cheese\b/i';
+$pkgAsButterRe = '/^\s*butter(?:\s+(?:salted|unsalted|plant[- ]?based))?\s*$/i';
+$pkgStickRe    = '/^\s*butter\s+(?:salted|unsalted|plant[- ]?based)\s*$/i';
 $pkgGroups = [];
 foreach ($topRows as $r) {
     if ($r['category'] !== 'packaged' || $r['each'] <= 0) continue;
     if ($r['name'] === UNIDENTIFIED_NAME) continue;
-    $g = preg_match($pkgAsPastaRe, $r['name']) ? 'Pasta' : $r['name'];
+    $g = preg_match($pkgAsPastaRe, $r['name']) ? 'Pasta'
+       : (preg_match($pkgAsButterRe, $r['name']) ? 'Butter' : $r['name']);
     if (!isset($pkgGroups[$g])) {
-        $pkgGroups[$g] = ['name' => $g, 'count' => 0.0, 'each' => 0, 'est_lbs' => 0.0, 'items' => []];
+        $pkgGroups[$g] = ['name' => $g, 'count' => 0.0, 'each' => 0, 'est_lbs' => 0.0, 'items' => [], 'note' => ''];
     }
-    $pkgGroups[$g]['count']   += $r['each'] * (preg_match($pkgTenthRe, $r['name']) ? 0.1 : 1.0);
+    if (preg_match($pkgTenthRe, $r['name'])) {
+        $factor = 0.1;  $pkgGroups[$g]['note'] = 'counted at a tenth';
+    } elseif (preg_match($pkgStickRe, $r['name'])) {
+        $factor = 0.25; $pkgGroups[$g]['note'] = 'sticks counted as packages of four';
+    } else {
+        $factor = 1.0;
+    }
+    $pkgGroups[$g]['count']   += $r['each'] * $factor;
     $pkgGroups[$g]['each']    += $r['each'];
     $pkgGroups[$g]['est_lbs'] += $r['est_lbs'];
     $pkgGroups[$g]['items'][]  = $r['name'];
@@ -1828,6 +1867,13 @@ renderNav('impact');
 
   .lede { font-size:.9rem; color:#555; line-height:1.55; }
   .lede strong { color:var(--brown); }
+  .trend-change { font-size:.9rem; margin:2px 0 8px; color:#333; }
+  .trend-change strong { font-size:1.05rem; }
+  .trend-change.up strong { color:#5E7F1C; }
+  .trend-change.down strong { color:#B5452B; }
+  .trend-change span { font-size:.8rem; color:#777; }
+  .trend-stats { font-size:.8rem; color:#555; margin-bottom:6px; }
+  .trend-stats strong { color:var(--brown); }
   .chart-wrap { padding:10px 4px; position:relative; }
   canvas { max-width:100%; }
   .no-data { padding:40px; text-align:center; color:#999; font-size:.9rem; }
@@ -2005,6 +2051,8 @@ renderNav('impact');
 
   <div class="card">
     <h2>📈 Food Distributed by Month</h2>
+    <?php if ($monthTrend !== null) echo rptTrendChangeHtml($monthTrend, 'food distributed per month', 'lb a month',
+        $monthLabels[$monthTrend['x0']], $monthLabels[$monthTrend['x1']], 0); ?>
     <p class="lede" style="margin-bottom:10px;">
       Bars split the estimated total three ways: <strong>produce</strong>,
       <strong>fresh &amp; frozen protein</strong>, and <strong>packaged
@@ -2014,7 +2062,22 @@ renderNav('impact');
       The three are mutually exclusive, so nothing is counted twice. The line is households
       served, on its own axis &mdash; when it tracks the bars, each household is
       getting a steady amount rather than a shrinking share.
+      The dashed line is the least-squares trend in total pounds per month, fitted to complete
+      calendar months only &mdash; a partly covered first or last month, or a month with no scans
+      on record, would read as a sudden drop.
     </p>
+    <div class="trend-stats">
+      <?php if ($monthTrend !== null): ?>
+        <strong><?= htmlspecialchars($monthTrend['formula']) ?></strong>
+        · R² = <?= number_format($monthTrend['r2'], 3) ?>
+        · <?= ($monthTrend['m'] >= 0 ? '+' : '−') . opN(abs($monthTrend['m'])) ?> lb per month,
+        where <em>x</em> is months since <?= htmlspecialchars($monthLabels[0]) ?> and <em>y</em> is pounds that month
+        (fitted to <?= count($monthTrendPts) ?> complete months).
+      <?php else: ?>
+        No trend line: it needs at least <?= IR_MIN_TREND_MONTHS ?> complete calendar months with scans
+        in the date range, and this range has <?= count($monthTrendPts) ?>.
+      <?php endif; ?>
+    </div>
     <div class="chart-wrap" style="height:360px;"><canvas id="monthChart"></canvas></div>
   </div>
 
@@ -2069,7 +2132,8 @@ renderNav('impact');
     <h2>🥫 Top Canned or Packaged Items Distributed</h2>
     <p class="lede" style="margin-bottom:10px;">
       Canned and packaged goods only, ranked by count. Raisins and dried cranberries
-      count at a tenth of the boxes scanned, mac and cheese is counted as pasta, and
+      count at a tenth of the boxes scanned, mac and cheese is counted as pasta,
+      butter handed out by the stick counts as one package per four sticks, and
       items still named Unidentified are left out.
     </p>
     <?php if ($topPackaged): ?>
@@ -2810,6 +2874,12 @@ renderNav('impact');
     }, $months)) ?>;
     var proteinLbs  = <?= json_encode(array_map(function ($v) { return round($v, 1); }, array_values($mProt))) ?>;
     var monthOrders = <?= json_encode(array_values($mOrders)) ?>;
+    // Trend in total pounds: a value only across the months it was fitted to
+    // (null elsewhere, so the line doesn't run over partial months).
+    var monthTrend  = <?= json_encode($monthTrend === null ? null : array_map(function ($i) use ($monthTrend) {
+        return ($i >= $monthTrend['x0'] && $i <= $monthTrend['x1'])
+            ? round($monthTrend['m'] * $i + $monthTrend['b'], 1) : null;
+    }, array_keys($months))) ?>;
 
     new Chart(document.getElementById('monthChart'), {
       data: {
@@ -2824,12 +2894,21 @@ renderNav('impact');
           { type:'line', label:'Households served', data:monthOrders, yAxisID:'y1',
             borderColor:'#2F6FA1', backgroundColor:'#2F6FA1', borderWidth:2.5,
             pointRadius:3, tension:0.3, fill:false, order:1 }
-        ]
+        ].concat(monthTrend ? [
+          { type:'line', label:'Trend (total lb)', data:monthTrend, stack:'trend',
+            // Near-black: the line runs along the bar tops, which are the
+            // brown packaged segment, so brown would vanish into them.
+            borderColor:'#222', backgroundColor:'transparent', borderWidth:2, borderDash:[6, 4],
+            pointRadius:0, pointHoverRadius:0, fill:false, spanGaps:false, order:0 }
+        ] : [])
       },
       options: {
         responsive:true, maintainAspectRatio:false,
         interaction:{ mode:'index', intersect:false },
-        plugins:{ legend:{ position:'top' } },
+        plugins:{ legend:{ position:'top',
+          // Dataset order, not draw order: the trend draws on top (order 0)
+          // but belongs at the end of the legend.
+          labels:{ sort:function (a, b) { return a.datasetIndex - b.datasetIndex; } } } },
         scales:{
           x:{ stacked:true, grid:{ color:GRID }, ticks:{ maxRotation:45 } },
           y:{ stacked:true, beginAtZero:true, grid:{ color:GRID },
@@ -2986,6 +3065,7 @@ renderNav('impact');
             'each'  => $r['each'],
             'lbs'   => round($r['est_lbs'], 1),
             'items' => $r['items'],
+            'note'  => $r['note'],
         ];
     }, $topPackaged)) ?>;
     if (pkg.length) new Chart(document.getElementById('packagedChart'), {
@@ -3006,7 +3086,7 @@ renderNav('impact');
           tooltip:{ callbacks:{ label: function (c) {
             var r = pkg[c.dataIndex];
             var s = r.value + (r.value === 1 ? ' item' : ' items');
-            if (r.value !== r.each) s += ' (' + r.each + ' scanned, counted at a tenth)';
+            if (r.note) s += ' (' + r.each + ' scanned, ' + r.note + ')';
             return s + ' (' + r.lbs + ' est. lb)';
           }, afterLabel: function (c) {
             var r = pkg[c.dataIndex];
