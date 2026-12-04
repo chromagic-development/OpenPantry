@@ -205,6 +205,62 @@ E.append(body(
     "<b>58% too much stock in winter</b> and <b>21% too little in summer</b>, "
     "with the shortfall falling in the season most likely to run out."))
 
+# ================================================================ rolling window
+E.append(kicker("AGAINST THE ROLLING WINDOW"))
+E += h1("What the GLM adds over the 30-day Velocity Window")
+E.append(body(
+    "The constant-variance column above is a whole-year regression. It is "
+    "<b>not</b> the trailing-average fallback, which measures ADV and σ over "
+    "the last Velocity Window days (30 by default) and so already follows the "
+    "season: in mid-winter its buffer is built from winter days. Against that "
+    "method the GLM's advantage is narrower, and it falls in three places."))
+E.append(bullet(
+    "<b>Lag.</b> A 30-day window describes demand centered about 15 days ago; a "
+    "14-day order covers demand centered about 7 days ahead — a three-week "
+    "gap. Mid-season, with the level flat, the gap costs nothing. On a seasonal "
+    "ramp it shows up in both the forecast and the buffer."))
+E.append(bullet(
+    "<b>Estimation noise.</b> The fallback's σ is measured over distribution "
+    "days only. A pantry open three days a week has about 13 of them in a 30-day "
+    "window, and a standard deviation from 13 points carries roughly ±20% "
+    "error before any heavy tail. One household taking several cases lifts "
+    "σ for exactly 30 days, then drops off all at once. φ is a ratio "
+    "pooled over every weekly bucket of history, so the same day is diluted "
+    "across the year instead of carrying a month."))
+E.append(bullet(
+    "<b>Trend counted as noise.</b> If demand climbs inside the window, the "
+    "climb widens σ though none of it is randomness. The GLM models the "
+    "climb, so it never reaches φ."))
+E.append(body(
+    "Bottled water in late spring: the last 30 days averaged 10/day with a daily "
+    "variance of 20 (σ ≈ 4.47/day); the model expects 15/day over the "
+    "next 14 days. Z = 1.65, φ = 2."))
+E.append(datatable(
+    ["Method", "Forecast", "Buffer", "Par level"],
+    [["30-day window", "140 = 10 × 14",
+      "27.6 = 1.65 × 4.47 × √14", "168"],
+     ["GLM", "210 = 15 × 14",
+      "33.8 = 1.65 × √(2 × 210)", "244"]],
+    [1.35, 1.45, 2.6, 1.15]))
+E.append(body(
+    "Of the 76-unit gap, 70 is the forecast and only 6 the buffer: on a ramp the "
+    "lag in the mean matters far more than the lag in the variance. The GLM's own "
+    "level is a recent window too — β<sub>0</sub> is anchored to the "
+    "last 4 full weeks — so what it adds is the projection from that window "
+    "to the order's horizon, plus a variance that needs no window of its own."))
+E.append(good("THE DIVISION OF LABOR",
+    "<b>The forecast is the recent part:</b> anchored to the last 4 weeks and "
+    "carried forward by trend and season. <b>φ is the stable part:</b> one "
+    "ratio learned from all history. Lead-time variance = φ × Forecast "
+    "joins them, so the buffer moves with the forecast without a 30-day sample "
+    "of its own."))
+E.append(warn("WHERE THE WINDOW WINS",
+    "It needs only 7 days of history, where the GLM needs 60 days and 10 weekly "
+    "buckets. And it notices within a month when demand becomes more or less "
+    "lumpy — a new per-household limit, a different case size — while "
+    "φ, pooled over all history, is slow to. Mid-season on a steady item "
+    "the two give similar buffers."))
+
 # ================================================================ ingredients
 E.append(kicker("THE THREE INGREDIENTS"))
 E += h1("Family, link, and design matrix are independent choices")
@@ -246,6 +302,19 @@ E.append(codeblock([
     "",
     "Var[T] / E[T] = (v + m²) / m    ← constant, independent of λ",
 ]))
+E.append(body(
+    "Here <b>λ is the expected number of households arriving in the period</b> "
+    "— the mean of the Poisson arrival count N, which itself varies from "
+    "period to period around it. Because the ratio on the last line does not "
+    "involve λ, it is the same for a busy period and a slow one, and the same "
+    "for a week and a fortnight: λ simply scales with the length of the window "
+    "and cancels out."))
+E.append(info("TWO DIFFERENT λ’S",
+    "In this derivation λ counts <i>households</i>. In "
+    + code("forecast.php") + " and in the formulas later in this document, "
+    "λ(t) is the expected <i>item demand per day</i> — in the terms above, "
+    "households per day × m. Same letter, different quantity: the model "
+    "never sees households, only the items they take."))
 E.append(body(
     "Variance comes out <b>exactly proportional to the mean</b>, and the constant "
     "of proportionality is φ. So φ is not a fudge factor bolted on to rescue a "
@@ -303,6 +372,64 @@ E.append(body(
     "true spread within <b>0.88\u20131.01\u00d7</b> across every demand pattern "
     "tested, including produce at \u03c6 \u2248 0.06 \u2014 a case where pure "
     "Poisson would have over-buffered by 4\u00d7."))
+
+# ================================================================ combining
+E.append(kicker("FROM FIT TO BUFFER"))
+E += h1("How trend, seasonality, and \u03c6 reach safety stock")
+E.append(body(
+    "\u03c6 is never multiplied against the trend line. Trend and seasonality do "
+    "one job and \u03c6 does another; they meet in a single step:"))
+E.append(codeblock([
+    "1. trend + seasonality  \u2192  Forecast F = \u03a3 \u03bb(today+d) over the lead time",
+    "2. \u03c6                     \u2192  Var = \u03c6 \u00d7 F",
+    "3. Z                     \u2192  Safety = Z \u00d7 \u221a(\u03c6 \u00d7 F)",
+]))
+E.append(bullet(
+    "<b>Trend and seasonality reach safety stock only through F</b>, and the "
+    "square root damps them. If growth or the season doubles the forecast, the "
+    "buffer grows by \u221a2 \u2248 1.41\u00d7, not 2\u00d7."))
+E.append(bullet(
+    "<b>\u03c6 is one constant per item.</b> It does not vary over time or with "
+    "the trend. That is legitimate because, as derived above, the variance-to-mean "
+    "ratio does not depend on the level or on the window length \u2014 so a \u03c6 "
+    "measured on weekly buckets applies unchanged to a 10- or 14-day lead time."))
+E.append(bullet(
+    "<b>G and S are readouts, not multipliers.</b> The Order Report displays "
+    "them, but growth and seasonality are already inside F; nothing is scaled "
+    "by them a second time."))
+E.append(body(
+    "<b>Seasonality is not estimated from the Pearson residuals.</b> It comes "
+    "from the sin/cos terms in the design matrix, fitted together with the trend. "
+    "The Pearson residuals are computed afterwards, against a fitted mean that "
+    "already contains both, and are used only to measure \u03c6:"))
+E.append(codeblock([
+    "r_i = (y_i \u2212 \u03bc_i) / \u221a\u03bc_i",
+    "\u03c6 = \u03a3 r_i\u00b2 / (n \u2212 p)",
+]))
+E.append(body(
+    "y<sub>i</sub> is a week's observed demand, \u03bc<sub>i</sub> the model's "
+    "fitted value for that week, n the number of weekly buckets, and p the "
+    "number of coefficients (intercept, trend, and two per harmonic)."))
+E.append(bullet(
+    "<b>Seasonal swings the model expects are not counted as noise.</b> A big "
+    "December week that the seasonal terms predicted leaves a small residual, so "
+    "it neither inflates \u03c6 nor pads the buffer."))
+E.append(bullet(
+    "<b>Each week is judged against its own expected level.</b> Dividing by "
+    "\u221a\u03bc means a miss of 10 items counts for less in a busy season "
+    "(\u03bc = 100) than in a slow one (\u03bc = 10) \u2014 the Var = \u03c6\u00b7\u03bc "
+    "assumption applied to the measurement itself."))
+E.append(bullet(
+    "<b>Seasonal terms cost degrees of freedom.</b> Each harmonic adds a sin and "
+    "a cos to p, so the divisor n \u2212 p keeps \u03c6 from being understated "
+    "by a model that has bent itself to fit the data."))
+E.append(warn("WHILE AN ITEM IS TREND-ONLY",
+    "Until an item has 330 days of history it is fitted with harmonics = 0, so "
+    "there are no seasonal terms to absorb seasonal swings. Those swings land in "
+    "the residuals and inflate \u03c6, making the buffer larger than a seasonal "
+    "fit would \u2014 the safe direction to be wrong. The same mechanism pads "
+    "\u03c6 for an item whose history steps up: \u03c6 is measured on the "
+    "unanchored fit, which misses the step."))
 
 # ================================================================ scope
 E.append(kicker("SCOPE"))
