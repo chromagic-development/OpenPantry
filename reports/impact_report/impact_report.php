@@ -1871,7 +1871,12 @@ renderNav('impact');
   .trend-change strong { font-size:1.05rem; }
   .trend-change.up strong { color:#5E7F1C; }
   .trend-change.down strong { color:#B5452B; }
-  .trend-change span { font-size:.8rem; color:#777; }
+  .trend-change .trend-detail { display:block; font-size:.8rem; color:#777; }
+  .trend-change.flat strong { color:#777; }
+  .trend-sig { display:inline-block; margin-left:6px; padding:1px 8px; border-radius:10px;
+               font-size:.72rem; font-weight:700; vertical-align:2px; cursor:help; }
+  .trend-sig.yes { background:#E6EFD2; color:#4A6614; }
+  .trend-sig.no  { background:#EEEBE3; color:#6B6458; }
   .trend-stats { font-size:.8rem; color:#555; margin-bottom:6px; }
   .trend-stats strong { color:var(--brown); }
   .chart-wrap { padding:10px 4px; position:relative; }
@@ -2064,12 +2069,16 @@ renderNav('impact');
       getting a steady amount rather than a shrinking share.
       The dashed line is the least-squares trend in total pounds per month, fitted to complete
       calendar months only &mdash; a partly covered first or last month, or a month with no scans
-      on record, would read as a sudden drop.
+      on record, would read as a sudden drop. It is tagged <strong>likely real</strong> when a slope
+      that steep would turn up by chance less than 1 time in 20 if the real trend were flat
+      (p &lt; 0.05), or <strong>not distinguishable from flat</strong> otherwise; the 95% range is
+      the span of total change the data supports. With only a few months that range is wide.
     </p>
     <div class="trend-stats">
       <?php if ($monthTrend !== null): ?>
         <strong><?= htmlspecialchars($monthTrend['formula']) ?></strong>
         · R² = <?= number_format($monthTrend['r2'], 3) ?>
+        <?php if ($monthTrend['p'] !== null): ?>· <?= rptPText($monthTrend) ?><?php endif; ?>
         · <?= ($monthTrend['m'] >= 0 ? '+' : '−') . opN(abs($monthTrend['m'])) ?> lb per month,
         where <em>x</em> is months since <?= htmlspecialchars($monthLabels[0]) ?> and <em>y</em> is pounds that month
         (fitted to <?= count($monthTrendPts) ?> complete months).

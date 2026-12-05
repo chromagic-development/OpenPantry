@@ -222,7 +222,9 @@ foreach ($dailyByDow as $dow => $pts) {
     }
 }
 usort($adjPoints, function ($a, $b) { return $a['x'] <=> $b['x']; });
-$adjTrend = rptLinearFit($adjPoints, TR_MIN_TREND_DAYS);
+// Each weekday average was estimated from these same days, so each one past
+// the first costs the significance test a degree of freedom.
+$adjTrend = rptLinearFit($adjPoints, TR_MIN_TREND_DAYS, max(0, count($weekdayMeans) - 1));
 
 // Label a half-hour slot compactly for the axis ("10:30a") and fully for the
 // tooltip / table ("10:30–11:00 AM").
@@ -320,7 +322,12 @@ renderNav('traffic');
   .trend-change strong { font-size:1.05rem; }
   .trend-change.up strong { color:#5E7F1C; }
   .trend-change.down strong { color:#B5452B; }
-  .trend-change span { font-size:.8rem; color:#777; }
+  .trend-change .trend-detail { display:block; font-size:.8rem; color:#777; }
+  .trend-change.flat strong { color:#777; }
+  .trend-sig { display:inline-block; margin-left:6px; padding:1px 8px; border-radius:10px;
+               font-size:.72rem; font-weight:700; vertical-align:2px; cursor:help; }
+  .trend-sig.yes { background:#E6EFD2; color:#4A6614; }
+  .trend-sig.no  { background:#EEEBE3; color:#6B6458; }
   @media print {
     .site-header, nav.subnav, .filter-card, .btn, form { display:none; }
     .daily-day { break-inside:avoid; }
@@ -425,6 +432,10 @@ renderNav('traffic');
       The dashed lines are least-squares linear trends: in each formula <em>x</em> is days since the
       Start Date and <em>y</em> is clients that day. R² is the share of the ups and downs the trend
       explains (0 to 1) — a low R² with a small slope just means traffic is steady.
+      Each trend is tagged <strong>likely real</strong> when a slope that steep would turn up by
+      chance less than 1 time in 20 if traffic were actually flat (p &lt; 0.05), or <strong>not
+      distinguishable from flat</strong> otherwise; the 95% range is the span of total change the
+      data supports. A low R² does not by itself mean the trend is noise.
     </p>
 
     <?php if ($adjPoints): ?>
@@ -439,6 +450,7 @@ renderNav('traffic');
         Hover a point for the actual count.
         <?php if ($adjTrend !== null): ?>
           <br><strong><?= htmlspecialchars($adjTrend['formula']) ?></strong> · R² = <?= number_format($adjTrend['r2'], 3) ?>
+          <?php if ($adjTrend['p'] !== null): ?>· <?= rptPText($adjTrend) ?><?php endif; ?>
           · <?= ($adjTrend['m'] >= 0 ? '+' : '−') . number_format(abs($adjTrend['m'] * 7), 1) ?> clients per typical day, per week
         <?php endif; ?>
       </div>
@@ -456,6 +468,7 @@ renderNav('traffic');
           <?= count($dc['points']) ?> day<?= count($dc['points']) === 1 ? '' : 's' ?> · avg <?= $dc['mean'] ?> clients
           <?php if ($t !== null): ?>
             <br><strong><?= htmlspecialchars($t['formula']) ?></strong> · R² = <?= number_format($t['r2'], 3) ?>
+            <?php if ($t['p'] !== null): ?>· <?= rptPText($t) ?><?php endif; ?>
             · <?= ($t['m'] >= 0 ? '+' : '−') . number_format(abs($t['m'] * 7), 1) ?> clients per week
           <?php else: ?>
             <br>Too few days for a trend (needs <?= TR_MIN_TREND_DAYS ?>).
