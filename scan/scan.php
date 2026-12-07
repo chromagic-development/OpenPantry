@@ -439,7 +439,7 @@ renderHead('Scan');
 
   <style>
     .wt-overlay {
-      position: fixed; inset: 0;
+      position: fixed; top: 0; right: 0; bottom: 0; left: 0;
       background: rgba(20, 14, 0, .62);
       align-items: center; justify-content: center;
       z-index: 9999; padding: 20px;
@@ -1120,6 +1120,38 @@ const net = {
   syncFails:  0,       // consecutive failed polls (one is a blip, two an outage)
 };
 
+// ── Old-Safari shims ────────────────────────────────────────────────
+// AbortSignal.timeout() is Safari 16+ and Promise.any Safari 14+; an older
+// iPad has neither, and the missing timeout made every request fail before
+// it was sent. withTimeout() runs run(signal) and rejects with a
+// TimeoutError after ms, aborting the request where AbortController exists
+// (Safari 11.1+) and simply abandoning it where it doesn't.
+function withTimeout(ms, run) {
+  const ctl = window.AbortController ? new AbortController() : null;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (ctl) ctl.abort();
+      const e = new Error('timed out');
+      e.name = 'TimeoutError';
+      reject(e);
+    }, ms);
+  });
+  return Promise.race([run(ctl ? ctl.signal : undefined), timeout]).then(
+    (v) => { clearTimeout(timer); return v; },
+    (e) => { clearTimeout(timer); throw e; });
+}
+
+// Promise.any: the first to fulfil wins; rejects only if all reject.
+function firstFulfilled(promises) {
+  return new Promise((resolve, reject) => {
+    let left = promises.length;
+    promises.forEach((p) => Promise.resolve(p).then(resolve, () => {
+      if (--left === 0) reject(new Error('all failed'));
+    }));
+  });
+}
+
 // opts.timeout   — override the default timeout
 // opts.escalate  — false: throw NetError without raising the window (the
 //                  sync poll decides for itself; the probe is already in it)
@@ -1141,14 +1173,18 @@ async function postJson(url, body, opts) {
   try {
     let r, text;
     try {
-      r = await fetch(url, {
-        method: 'POST',
-        headers: {'Content-Type':'application/json'},
-        body: JSON.stringify(body),
-        cache: 'no-store',
-        signal: AbortSignal.timeout(timeoutMs),
+      // The timeout covers reading the body too, as AbortSignal.timeout did.
+      [r, text] = await withTimeout(timeoutMs, async (signal) => {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify(body),
+          cache: 'no-store',
+          credentials: 'same-origin',   // Safari < 12.1 sent no cookies by default
+          signal,
+        });
+        return [res, await res.text()];
       });
-      text = await r.text();
     } catch (e) {
       const timedOut = !!e && e.name === 'TimeoutError';
       throw new NetError('unreachable',
@@ -1225,10 +1261,10 @@ function connectionLost(err) {
 // opaque and unreadable, but that it arrived at all is the whole question.
 async function internetReachable() {
   if (navigator.onLine === false) return false;
-  const ping = (u) => fetch(u, { mode: 'no-cors', cache: 'no-store',
-                                 signal: AbortSignal.timeout(4000) });
+  const ping = (u) => withTimeout(4000, (signal) =>
+    fetch(u, { mode: 'no-cors', cache: 'no-store', signal }));
   try {
-    await Promise.any([
+    await firstFulfilled([
       ping('https://www.gstatic.com/generate_204'),
       ping('https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/package.json'),
     ]);

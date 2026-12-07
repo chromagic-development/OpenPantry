@@ -156,7 +156,7 @@ renderHead('Uptime Monitor');
   .mon-toast.show { opacity: 1; transform: translateY(0); }
 
   /* ── Connection-lost window (same design as the scan station's) ── */
-  .net-overlay { position: fixed; inset: 0; z-index: 1000; padding: 20px;
+  .net-overlay { position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 1000; padding: 20px;
                  background: rgba(40, 8, 0, .72); display: none;
                  align-items: center; justify-content: center; }
   .net-overlay.show { display: flex; }
@@ -473,6 +473,38 @@ $('btnTestSound').addEventListener('click', () => {
 $('audioHint').addEventListener('click', unlockAudio);
 
 // ── The check ────────────────────────────────────────────────────────
+// ── Old-Safari shims ────────────────────────────────────────────────
+// AbortSignal.timeout() is Safari 16+ and Promise.any Safari 14+; an older
+// iPad has neither, and the missing timeout made every request fail before
+// it was sent. withTimeout() runs run(signal) and rejects with a
+// TimeoutError after ms, aborting the request where AbortController exists
+// (Safari 11.1+) and simply abandoning it where it doesn't.
+function withTimeout(ms, run) {
+  const ctl = window.AbortController ? new AbortController() : null;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (ctl) ctl.abort();
+      const e = new Error('timed out');
+      e.name = 'TimeoutError';
+      reject(e);
+    }, ms);
+  });
+  return Promise.race([run(ctl ? ctl.signal : undefined), timeout]).then(
+    (v) => { clearTimeout(timer); return v; },
+    (e) => { clearTimeout(timer); throw e; });
+}
+
+// Promise.any: the first to fulfil wins; rejects only if all reject.
+function firstFulfilled(promises) {
+  return new Promise((resolve, reject) => {
+    let left = promises.length;
+    promises.forEach((p) => Promise.resolve(p).then(resolve, () => {
+      if (--left === 0) reject(new Error('all failed'));
+    }));
+  });
+}
+
 class CheckError extends Error {
   constructor(kind, message) { super(message); this.kind = kind; }
 }
@@ -483,8 +515,10 @@ class CheckError extends Error {
 async function fetchStatus() {
   let r, text;
   try {
-    r = await fetch(STATUS_URL, { cache: 'no-store', signal: AbortSignal.timeout(CHECK_TIMEOUT_MS) });
-    text = await r.text();
+    [r, text] = await withTimeout(CHECK_TIMEOUT_MS, async (signal) => {
+      const res = await fetch(STATUS_URL, { cache: 'no-store', credentials: 'same-origin', signal });
+      return [res, await res.text()];
+    });
   } catch (e) {
     throw new CheckError('unreachable', e && e.name === 'TimeoutError'
       ? 'no reply within ' + (CHECK_TIMEOUT_MS / 1000) + ' seconds'
@@ -506,10 +540,10 @@ async function fetchStatus() {
 // one arrived at all is the answer.
 async function internetReachable() {
   if (navigator.onLine === false) return false;
-  const ping = (u) => fetch(u, { mode: 'no-cors', cache: 'no-store',
-                                 signal: AbortSignal.timeout(4000) });
+  const ping = (u) => withTimeout(4000, (signal) =>
+    fetch(u, { mode: 'no-cors', cache: 'no-store', signal }));
   try {
-    await Promise.any([
+    await firstFulfilled([
       ping('https://www.gstatic.com/generate_204'),
       ping('https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/package.json'),
     ]);
