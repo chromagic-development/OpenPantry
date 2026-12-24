@@ -503,6 +503,8 @@ let dragSrc = null;
 async function loadItems() {
   const res  = await fetch('../api.php?action=get_config');
   const data = await res.json();
+  // On a refusal (the login expired) keep the table as it is.
+  if (!data.success) { showToast('⚠ Could not load items: ' + (data.error || 'unknown error')); return; }
   items = data.items || [];
   groupItems();
   savedItems = items.map(o => Object.assign({}, o));

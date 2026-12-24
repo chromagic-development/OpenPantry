@@ -1,5 +1,18 @@
 <?php
 require_once 'db.php';
+require_once '../auth.php'; // fpRenderAccessDenied() — shared styled Access Denied wall
+
+// The same network + allowed-hours wall as the form that posts here
+// (index.php). Without it, anyone with this URL could add orders to the pick
+// queue from anywhere, at any hour.
+$denied = foodscanAccessDenial();
+if ($denied === 'network') {
+    fpRenderAccessDenied('');
+}
+if ($denied === 'hours') {
+    fpRenderAccessDenied('Access is closed right now. Please try again when the pantry is open.');
+}
+
 $db = getDB();
 
 // ── Validate name ─────────────────────────────────────────────────────────────

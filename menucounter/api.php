@@ -4,6 +4,43 @@ require_once 'db.php';
 
 $action = $_POST['action'] ?? $_GET['action'] ?? '';
 
+// ── Access control ───────────────────────────────────────────────────────────
+// Each action gets the gate of the page that calls it, so this endpoint is
+// never easier to reach than the UI in front of it:
+//   * Item admin (admin/admin.php): the fp_admin_auth cookie, administrator or
+//     supervisor. No network wall, because admin.php has none (it is used
+//     off-site). save_config also limits what a supervisor may change, below.
+//   * Everything else is the pick queue (orders/orders.php): no login, since
+//     volunteers never sign in, but the same network + allowed-hours wall as
+//     that page. `access_denied` makes it show its "server refused this
+//     computer" window.
+// Writes must be POST: the cookie is SameSite=Lax, which a cross-site link (a
+// top-level GET) still carries, and a bodiless save_notes would blank the
+// banner. The order form (index.php -> submit_order.php) never calls this file.
+function mcRefuse(int $status, array $reply): void {
+    http_response_code($status);
+    echo json_encode(['success' => false] + $reply);
+    exit;
+}
+
+if (in_array($action, ['get_config', 'save_notes', 'save_config'], true)) {
+    if (foodscanAuthRole() === '') {
+        mcRefuse(403, ['error' => 'You are not signed in. Reload the admin page and sign in again.']);
+    }
+} else {
+    $denied = foodscanAccessDenial();
+    if ($denied !== '') {
+        mcRefuse(403, [
+            'access_denied' => $denied,
+            'error'         => $denied === 'network' ? 'Network not allowed' : 'Outside permitted access hours',
+        ]);
+    }
+}
+if (!in_array($action, ['get_config', 'get_orders'], true)
+    && ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+    mcRefuse(405, ['error' => 'This action must be sent as a POST.']);
+}
+
 try {
     $db = getDB();
 

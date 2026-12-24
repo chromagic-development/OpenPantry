@@ -612,9 +612,9 @@ async function apiFetch(url, opts) {
     try { d = JSON.parse(text); } catch (e) {
       throw new NetError('unreachable', 'it returned an error page, HTTP ' + r.status);
     }
-    // Not sent by menucounter/api.php today, which has no network gate of its
-    // own; honoured so the page explains a refusal if one is ever added there
-    // the way auth.php's requireAllowedIPAPI() reports it.
+    // menucounter/api.php applies this page's network + allowed-hours wall to
+    // every queue action and reports a refusal the way auth.php's
+    // requireAllowedIPAPI() does (HTTP 403 with `access_denied`).
     if (d && d.access_denied) {
       throw new NetError('refused', d.error || 'Access denied', { deniedBy: d.access_denied });
     }

@@ -78,6 +78,18 @@ function foodscanAllowedIPs(): array {
     return $ips;
 }
 
+// Which station-wide wall the visitor is behind: 'network' when allowed IPs are
+// set and REMOTE_ADDR isn't one of them, 'hours' outside the Allowed Hours
+// schedule, '' when both pass. The same two checks, in the same order, that
+// index.php and orders/orders.php make before rendering -- for the endpoints
+// those pages post to, so neither is easier to reach than its page.
+function foodscanAccessDenial(): string {
+    $allowed = foodscanAllowedIPs();
+    if ($allowed && !in_array($_SERVER['REMOTE_ADDR'] ?? '', $allowed, true)) return 'network';
+    if (!fsScheduleAllowsNow(foodscanSetting('access_schedule', ''))) return 'hours';
+    return '';
+}
+
 // ── Shared admin/supervisor auth cookie ──────────────────────────────────────
 // The PantryPrep pages here trust the same `fp_admin_auth` cookie FoodScan
 // issues (auth.php). Two passwords can mint it: `admin_password` and the

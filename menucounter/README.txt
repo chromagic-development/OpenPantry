@@ -210,6 +210,9 @@ it uses SQLite, which stores all data in a single local file (picklist.db).
     not matching the configured IP. Leave blank to allow all IPs.
 
   - orders_listing.php and admin.php are not accessible without the admin cookie.
+  - api.php and submit_order.php check each request the way the page behind it
+    does: item admin actions need the admin or supervisor cookie; the pick
+    queue and order submission need an allowed IP within Allowed Hours.
 
   - orders.php uses the same IP restriction as index.php.
 
