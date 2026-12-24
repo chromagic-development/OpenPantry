@@ -269,6 +269,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // run of goods it will never order by UPC.
         setSetting('ignore_unknown_items', isset($_POST['ignore_unknown_items']) ? '1' : '0');
         $sysSaved = 'Unknown-item handling saved.';
+    } elseif ($action === 'save_delivery_ignore_stock') {
+        // Whether the delivery menus need stock. Off: an item is offered only
+        // while its inventory count is above zero. On: every Deliverable
+        // inventory item is offered whatever its count (deliveryIgnoresStock
+        // in delivery/db.php).
+        setSetting('delivery_ignore_stock', isset($_POST['delivery_ignore_stock']) ? '1' : '0');
+        $sysSaved = 'Delivery stock requirement saved.';
     } else {
         // Free-text fields: stored as typed.
         foreach (['openai_api_key', 'openai_model'] as $k) {
@@ -351,6 +358,7 @@ $lastErr  = setting('last_openai_error', '');
 $hasCurl  = function_exists('curl_init');
 $tareOz   = setting('tare_oz', '0');
 $ignoreUnknown = (setting('ignore_unknown_items', '0') ?? '0') === '1';
+$deliveryIgnoreStock = (setting('delivery_ignore_stock', '0') ?? '0') === '1';
 
 $supervisorSet = fpSupervisorEnabled();
 
@@ -487,7 +495,7 @@ renderNav('settings');
       <h2 style="margin-top:24px;">Par Level Defaults</h2>
       <div class="row">
         <div>
-          <label for="lt">Default Lead Time (days)</label>
+          <label for="lt" title="How many days of demand each order has to cover. Ordering on a fixed schedule with quick delivery: days between orders + days to deliver (weekly, delivered next day = 8). Ordering as needed from a slower supplier: days from placing the order to delivery.">Default Lead Time (days)</label>
           <input type="number" id="lt" name="default_lead_time" min="1" max="365" value="<?= htmlspecialchars($lt) ?>">
         </div>
         <div>
@@ -976,6 +984,34 @@ renderNav('settings');
     table.gc-map input[type="checkbox"] { width: auto; cursor: pointer; }
   </style>
 
+  <!-- ── Delivery Menu Stock ───────────────────────────────────── -->
+  <div class="card">
+    <h2>Delivery Menu Stock</h2>
+    <p style="color:#777; font-size:.85rem; margin-bottom:14px;">
+      Normally an item is offered on the delivery menu only while its inventory count is above
+      zero. Turn this on to offer every inventory item marked <strong>Deliverable</strong>,
+      whatever its count: on the Client Delivery Menu, the printed Delivery Order Forms, and the
+      upload of completed menus. Useful when deliveries are packed from stock that hasn't been
+      counted in yet.
+    </p>
+    <p style="color:#777; font-size:.85rem; margin-bottom:14px;">
+      Items still need <strong>Deliverable</strong> turned on in Inventory. Delivering an item
+      with no stock records it on the order as usual and leaves its count at 0.
+    </p>
+    <form method="post" id="deliveryIgnoreStockForm">
+      <input type="hidden" name="fs_action" value="save_delivery_ignore_stock">
+      <label class="switch-row" for="deliveryIgnoreStock">
+        <span class="switch">
+          <input type="checkbox" name="delivery_ignore_stock" value="1" id="deliveryIgnoreStock"
+                 <?= $deliveryIgnoreStock ? 'checked' : '' ?>>
+          <span class="switch-track" aria-hidden="true"></span>
+        </span>
+        <span>Offer delivery items even when they are out of stock</span>
+      </label>
+      <button type="submit" class="btn btn-primary" id="deliveryIgnoreStockSave">Save Delivery Stock Requirement</button>
+    </form>
+  </div>
+
   <!-- ── Manage Events ─────────────────────────────────────────── -->
   <div class="card">
     <h2>Manage Events</h2>
@@ -1215,10 +1251,13 @@ document.getElementById('btnTest').addEventListener('click', async () => {
 // still works if this script never runs. Skipped entirely for a supervisor
 // session, whose read-only view keeps the disabled switch and disabled button
 // like every other card on this page.
-(function () {
-  var form = document.getElementById('ignoreUnknownForm');
-  var box  = document.getElementById('ignoreUnknownItems');
-  var btn  = document.getElementById('ignoreUnknownSave');
+// Delivery Menu Stock is the same kind of single switch and works the same way.
+[['ignoreUnknownForm',       'ignoreUnknownItems',  'ignoreUnknownSave'],
+ ['deliveryIgnoreStockForm', 'deliveryIgnoreStock', 'deliveryIgnoreStockSave']
+].forEach(function (ids) {
+  var form = document.getElementById(ids[0]);
+  var box  = document.getElementById(ids[1]);
+  var btn  = document.getElementById(ids[2]);
   if (!form || !box || !btn || box.disabled) return;
   btn.style.display = 'none';
   var sent = false;
@@ -1230,7 +1269,7 @@ document.getElementById('btnTest').addEventListener('click', async () => {
     sent = true;
     form.submit();
   });
-})();
+});
 <?php endif; ?>
 </script>
 <?php if ($isSupervisor): ?>

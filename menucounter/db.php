@@ -40,6 +40,32 @@ function foodscanSetting(string $key, ?string $default = null): ?string {
     }
 }
 
+// Every Generic Name in FoodScan's inventory (openpantry.db), trimmed, one
+// per spelling that differs only in capitals or spacing, A-Z. The order-form
+// item list may only gain names from here (admin.php's Add Item picker;
+// api.php save_config checks it). [] when the database can't be read.
+function foodscanInventoryGenericNames(): array {
+    $path = fsDbPath('openpantry.db');
+    if (!file_exists($path)) return [];
+    try {
+        $fdb = new PDO('sqlite:' . $path);
+        $fdb->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $rows = $fdb->query("SELECT generic_name FROM inventory WHERE TRIM(COALESCE(generic_name, '')) <> ''")
+                    ->fetchAll(PDO::FETCH_COLUMN);
+    } catch (\PDOException $e) {
+        return [];
+    }
+    $out = [];
+    foreach ($rows as $n) {
+        $n = trim(preg_replace('/\s+/u', ' ', (string)$n) ?? '');
+        $k = function_exists('mb_strtolower') ? mb_strtolower($n, 'UTF-8') : strtolower($n);
+        if ($n !== '') $out[$k] ??= $n;
+    }
+    $out = array_values($out);
+    usort($out, 'strcasecmp');
+    return $out;
+}
+
 // The public IPv4 addresses the network gate accepts — the primary one plus
 // the two optional extras (Settings -> Secure Network Access). Mirrors
 // fpAllowedIPs() in auth.php, read through this app's own settings reader.
@@ -205,6 +231,45 @@ function openPicklistDb(): PDO {
         value TEXT DEFAULT ''
     )");
 
+    // Order-form categories, in menu order (Admin -> Categories). They used to
+    // be a fixed list repeated in admin.php, index.php and delivery/db.php.
+    // config_items.category still holds the category NAME, so this table only
+    // says which names exist and the order the order form shows them in.
+    // Created and seeded once: the lookup below is a read of sqlite_master,
+    // so the kiosk polls pay nothing further, and an admin who removes every
+    // category does not get the defaults back on the next request.
+    $hasCats = $db->query(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'menu_categories'"
+    )->fetchColumn();
+    if (!$hasCats) {
+        $db->exec("CREATE TABLE IF NOT EXISTS menu_categories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            sort_order INTEGER DEFAULT 0,
+            delivery_sort_order INTEGER DEFAULT NULL
+        )");
+        // The six categories that were hard-coded, in the order form's order,
+        // then any other name an existing item already uses so none is lost.
+        $seed = ['DAIRY', 'DRY GOODS', 'FROZEN ITEMS', 'SPECIALS', 'PRODUCE', 'OTHER ITEMS'];
+        foreach ($db->query("SELECT DISTINCT category FROM config_items ORDER BY category")
+                    ->fetchAll(PDO::FETCH_COLUMN) as $used) {
+            $used = trim((string)$used);
+            if ($used !== '') $seed[] = $used;
+        }
+        // INSERT OR IGNORE: duplicates in $seed, and a second request racing
+        // this one through the same seed, both fall to the UNIQUE constraint.
+        $ins = $db->prepare("INSERT OR IGNORE INTO menu_categories (name, sort_order) VALUES (?, ?)");
+        foreach ($seed as $i => $name) {
+            $ins->execute([$name, $i]);
+        }
+    }
+    // The delivery menu's own category order (drag-and-drop on
+    // delivery/index.php, administrator only), used by the delivery kiosk, the
+    // printed Delivery Order Form and the Packing & Delivery List. NULL until
+    // someone reorders there, which leaves the delivery side following
+    // sort_order above. Added after the table first shipped, hence the ALTER.
+    try { $db->exec("ALTER TABLE menu_categories ADD COLUMN delivery_sort_order INTEGER DEFAULT NULL"); } catch (Exception $e) {}
+
     // (admin_password / allowed_ip moved to openpantry.db — see foodscanSetting().)
 
     // Seed default items if table is empty
@@ -253,4 +318,171 @@ function menuSetting(PDO $db, string $key, string $default = ''): string {
 function setMenuSetting(PDO $db, string $key, string $value): void {
     $db->prepare('INSERT OR REPLACE INTO menu_settings (key, value) VALUES (?, ?)')
        ->execute([$key, $value]);
+}
+
+// ── Order-form categories (menu_categories) ──────────────────────────────────
+
+// Category names in menu order.
+function menuCategories(PDO $db): array {
+    return $db->query("SELECT name FROM menu_categories ORDER BY sort_order, id")
+              ->fetchAll(PDO::FETCH_COLUMN);
+}
+
+// The menu's category order for a set of items grouped by category: the
+// categories table first, then any name an item uses that is not in it (a
+// category removed while an item still pointed at it), so no item is dropped.
+function menuCategoryOrder(PDO $db, array $grouped): array {
+    $out = [];
+    foreach (menuCategories($db) as $c) {
+        if (isset($grouped[$c])) $out[] = $c;
+    }
+    foreach (array_keys($grouped) as $c) {
+        $c = (string)$c; // PHP turns a numeric-string key into an int
+        if (!in_array($c, $out, true)) $out[] = $c;
+    }
+    return $out;
+}
+
+// How many config items use each category name, keyed by name.
+function menuCategoryItemCounts(PDO $db): array {
+    $out = [];
+    foreach ($db->query("SELECT category, COUNT(*) AS n FROM config_items GROUP BY category")
+                ->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $out[$r['category']] = (int)$r['n'];
+    }
+    return $out;
+}
+
+// A typed category name as stored: trimmed, inner whitespace collapsed, and
+// upper-cased to match the existing ones. Throws InvalidArgumentException
+// (message fit to show the admin) when empty or over 40 characters.
+function normalizeMenuCategoryName(string $name): string {
+    $name = trim(preg_replace('/\s+/u', ' ', $name));
+    $name = function_exists('mb_strtoupper') ? mb_strtoupper($name, 'UTF-8') : strtoupper($name);
+    if ($name === '') {
+        throw new InvalidArgumentException('Type a category name first.');
+    }
+    if ((function_exists('mb_strlen') ? mb_strlen($name, 'UTF-8') : strlen($name)) > 40) {
+        throw new InvalidArgumentException('Category names can be at most 40 characters.');
+    }
+    return $name;
+}
+
+// The stored spelling of a category name, matched case-insensitively (the
+// column is COLLATE NOCASE), or null when there is none.
+function findMenuCategory(PDO $db, string $name): ?string {
+    $s = $db->prepare("SELECT name FROM menu_categories WHERE name = ?");
+    $s->execute([$name]);
+    $v = $s->fetchColumn();
+    return $v === false ? null : (string)$v;
+}
+
+// Add a category at the end of the menu. Returns the stored name; throws
+// InvalidArgumentException with a message fit to show the admin.
+function addMenuCategory(PDO $db, string $name): string {
+    $name = normalizeMenuCategoryName($name);
+    if (findMenuCategory($db, $name) !== null) {
+        throw new InvalidArgumentException('There is already a category named ' . $name . '.');
+    }
+    $next = (int)$db->query("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM menu_categories")->fetchColumn();
+    $db->prepare("INSERT INTO menu_categories (name, sort_order) VALUES (?, ?)")->execute([$name, $next]);
+    return $name;
+}
+
+// Put the categories in a new menu order. $names is every category, in the
+// order wanted (any spelling; names are matched case-insensitively). Refused
+// when it isn't exactly the current set, which means the list changed in
+// another tab since the page loaded. Only the order form's sort_order moves:
+// the delivery menu keeps its own order (delivery_sort_order).
+function reorderMenuCategories(PDO $db, array $names): void {
+    $current = menuCategories($db);
+    $byLc = [];
+    foreach ($current as $c) $byLc[strtolower($c)] = $c;
+    $ordered = [];
+    foreach ($names as $n) {
+        $lc = strtolower(trim((string)$n));
+        if (!isset($byLc[$lc]) || isset($ordered[$lc])) {
+            throw new InvalidArgumentException('The categories changed since this page loaded. Reload the page and try again.');
+        }
+        $ordered[$lc] = $byLc[$lc];
+    }
+    if (count($ordered) !== count($current)) {
+        throw new InvalidArgumentException('The categories changed since this page loaded. Reload the page and try again.');
+    }
+    $db->beginTransaction();
+    try {
+        $upd = $db->prepare("UPDATE menu_categories SET sort_order = ? WHERE name = ?");
+        $i = 0;
+        foreach ($ordered as $name) $upd->execute([$i++, $name]);
+        $db->commit();
+    } catch (Exception $e) {
+        $db->rollBack();
+        throw $e;
+    }
+}
+
+// Rename a category, keeping its place in the menu. Carried everywhere the
+// name is stored, in one transaction:
+//   * config_items.category — the items in it move with it;
+//   * order_items.category  — past and pending orders, both the rows linked
+//     to those items (as Save All Changes already does when an item's category
+//     changes) and older unlinked rows filed under the same name, so reports
+//     don't split the category's history across two names.
+// Renaming onto another existing category is refused rather than merged.
+// Returns the new stored name.
+function renameMenuCategory(PDO $db, string $old, string $new): string {
+    $stored = findMenuCategory($db, $old);
+    if ($stored === null) {
+        throw new InvalidArgumentException('There is no category named ' . $old . '.');
+    }
+    $new = normalizeMenuCategoryName($new);
+    if ($new === $stored) {
+        throw new InvalidArgumentException('That is already the name of this category.');
+    }
+    $other = findMenuCategory($db, $new);
+    if ($other !== null && strcasecmp($other, $stored) !== 0) {
+        throw new InvalidArgumentException('There is already a category named ' . $other . '.');
+    }
+
+    $db->beginTransaction();
+    try {
+        // order_items first: the linked rows are found through config_items,
+        // which still carries the old name at this point.
+        $db->prepare(
+            "UPDATE order_items SET category = :new
+              WHERE category = :old COLLATE NOCASE
+                 OR config_item_id IN (SELECT id FROM config_items WHERE category = :old2 COLLATE NOCASE)"
+        )->execute([':new' => $new, ':old' => $stored, ':old2' => $stored]);
+        $db->prepare("UPDATE config_items SET category = ? WHERE category = ? COLLATE NOCASE")
+           ->execute([$new, $stored]);
+        $db->prepare("UPDATE menu_categories SET name = ? WHERE name = ?")
+           ->execute([$new, $stored]);
+        $db->commit();
+    } catch (\Throwable $e) {
+        $db->rollBack();
+        throw $e;
+    }
+    return $new;
+}
+
+// Remove a category. Refused while any item still uses it: those items would
+// otherwise point at a name the admin dropdown no longer offers. Past orders
+// keep their own copy of the name (order_items.category), so reports and the
+// order queue are unaffected.
+function removeMenuCategory(PDO $db, string $name): void {
+    $used = $db->prepare("SELECT COUNT(*) FROM config_items WHERE category = ? COLLATE NOCASE");
+    $used->execute([$name]);
+    $n = (int)$used->fetchColumn();
+    if ($n > 0) {
+        throw new InvalidArgumentException(
+            $n . ($n === 1 ? ' item still uses ' : ' items still use ') . $name
+            . '. Move ' . ($n === 1 ? 'it' : 'them') . ' to another category, or remove '
+            . ($n === 1 ? 'it' : 'them') . ', and save before removing the category.'
+        );
+    }
+    $del = $db->prepare("DELETE FROM menu_categories WHERE name = ?");
+    $del->execute([$name]);
+    if ($del->rowCount() === 0) {
+        throw new InvalidArgumentException('There is no category named ' . $name . '.');
+    }
 }

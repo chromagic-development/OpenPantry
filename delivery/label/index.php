@@ -1,14 +1,20 @@
 <?php
-// Delivery address-label station. Scan (or type) the order number from a
-// client's Packing & Delivery List and the client's address label prints
-// straight away for a Brother DK-1202 die-cut shipping label (2.4" x 3.9").
-// The label is the same one "Print with address labels" puts four to a sheet:
-// the group, large in a box, over the client's name and address.
+// Delivery address-label station. Scan (or type) a client's address barcode
+// and the client's address label prints straight away for a Brother DK-1202
+// die-cut shipping label (2.4" x 3.9"). The label is the same one "Print with
+// address labels" puts four to a sheet: the group, large in a box, over the
+// client's name and address.
+//
+// The barcode is the client's own: "C" and the client id (C12, captioned
+// CLIENT #12), printed on the Delivery Order Form, the Packing & Delivery List
+// and the OrderAhead barcode sheet. It maps straight to the client's saved
+// address, so it prints whatever the client's delivery state. A plain number
+// is read the old way, as an order number off a Packing & Delivery List
+// printed before the client barcode, and still prints only for that client's
+// current delivery.
 //
 // Gated like the delivery kiosk (../index.php): the pantry network and access
-// hours, no login. A label prints only for a saved client's current delivery,
-// i.e. one that client/client.php has not reset since — the client's newest
-// delivery order while their delivered_at stamp is still set.
+// hours, no login.
 //
 // Printing: with a Brother QL-1100 on the station's USB (an Android tablet
 // through a USB-C hub, in Chrome), the label goes straight to the printer with
@@ -23,18 +29,59 @@ require_once __DIR__ . '/../../common.php';
 require_once __DIR__ . '/../../auth.php';
 require_once __DIR__ . '/../db.php';
 
-// ── Lookup: POST order=N → the client to print, as JSON ──────────────────────
+// ── Lookup: POST code=C12 (or a legacy order number) → the client, as JSON ──
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     requireAllowedIPAPI();
     header('Content-Type: application/json');
-    echo json_encode(deliveryLabelLookup(getDB(), (string)($_POST['order'] ?? '')));
+    $code = (string)($_POST['code'] ?? $_POST['order'] ?? '');
+    echo json_encode(deliveryLabelLookupCode(getDB(), $code));
     exit;
 }
 
+// A scanned or typed code: "C12" / "CLIENT #12" (any case and spacing) is a
+// client; digits alone are an order number from an older printout.
+function deliveryLabelLookupCode(PDO $db, string $raw): array {
+    $raw = trim($raw);
+    if (preg_match('/^C(?:LIENT)?\s*#?\s*(\d{1,9})$/i', $raw, $m)) {
+        return deliveryLabelLookupClient($db, (int)$m[1]);
+    }
+    return deliveryLabelLookup($db, $raw);
+}
+
+// A client barcode: the client's saved name, group and address. Refused only
+// for a client no longer on the list, or one disabled there (an OrderAhead
+// client prints either way: Enabled is about the delivery rotation, which an
+// OrderAhead client is never in).
+function deliveryLabelLookupClient(PDO $db, int $clientId): array {
+    $st = $db->prepare(
+        "SELECT id, name, grp, address, city, enabled, orderahead
+           FROM delivery_clients WHERE id = ?"
+    );
+    $st->execute([$clientId]);
+    $c = $st->fetch();
+    if (!$c) {
+        return ['ok' => false, 'error' => "Client #{$clientId} is not on the client list."];
+    }
+    if (!(int)$c['enabled'] && !(int)$c['orderahead']) {
+        return ['ok' => false, 'error' => "Client #{$clientId} ({$c['name']}) is disabled on the client list."];
+    }
+    $c = fsDecryptClientFields($c);
+    return [
+        'ok'      => true,
+        'ref'     => 'Client #' . $clientId,
+        'name'    => (string)$c['name'],
+        'group'   => (string)$c['grp'],
+        'address' => (string)$c['address'],
+        'city'    => (string)$c['city'],
+    ];
+}
+
+// Legacy: an order number from a Packing & Delivery List printed before the
+// client barcode. Prints only for that saved client's current delivery.
 function deliveryLabelLookup(PDO $db, string $raw): array {
     $raw = trim($raw);
     if (!preg_match('/^\d{1,9}$/', $raw)) {
-        return ['ok' => false, 'error' => 'Not an order number: ' . $raw];
+        return ['ok' => false, 'error' => 'Not a client barcode: ' . $raw];
     }
     $orderId = (int)$raw;
 
@@ -79,6 +126,7 @@ function deliveryLabelLookup(PDO $db, string $raw): array {
     $c = fsDecryptClientFields($c);
     return [
         'ok'       => true,
+        'ref'      => 'Order #' . $orderId,
         'order_id' => $orderId,
         'name'     => (string)$c['name'],
         'group'    => (string)$c['grp'],
@@ -156,10 +204,10 @@ renderHead('Delivery Labels');
   </div>
   <div class="card">
     <h2>Delivery Address Labels</h2>
-    <label for="orderInput">Scan or type the order # from the Packing &amp; Delivery List</label>
-    <input type="text" id="orderInput" inputmode="numeric" autocomplete="off"
-           autocapitalize="off" autocorrect="off" spellcheck="false"
-           placeholder="Order #" autofocus>
+    <label for="orderInput">Scan the client barcode from the Delivery Order Form, the Packing &amp; Delivery List or the OrderAhead barcode sheet, or type it (C12)</label>
+    <input type="text" id="orderInput" autocomplete="off"
+           autocapitalize="characters" autocorrect="off" spellcheck="false"
+           placeholder="Client barcode (C12)" autofocus>
     <div class="lbl-result">
       <div id="status" role="status" aria-live="polite"></div>
       <canvas id="preview" width="696" height="1109" aria-label="Last label printed"></canvas>
@@ -182,7 +230,7 @@ const history = document.getElementById('history');
 const label   = document.getElementById('label');
 const preview = document.getElementById('preview');
 const notReady = document.getElementById('scanNotReady');
-const queue = [];     // order numbers scanned, waiting their turn to print
+const queue = [];     // codes scanned, waiting their turn to print
 let working = false;  // queue is being worked through
 
 // ── Keeping the scanner's keystrokes in the order field ───────────────────
@@ -454,15 +502,16 @@ function printDialog(c) {
   });
 }
 
-// ── Order numbers → labels ────────────────────────────────────────────────
-// Scans queue up, so a second list scanned while a label is still printing
-// waits its turn instead of being lost.
+// ── Client barcodes → labels ──────────────────────────────────────────────
+// Scans queue up, so a second sheet scanned while a label is still printing
+// waits its turn instead of being lost. "C12" is a client; digits alone are an
+// order number off an older Packing & Delivery List (the server sorts it out).
 function submitOrder() {
-  const raw = input.value.replace(/\D/g, '');
+  const raw = input.value.trim().toUpperCase().replace(/\s+/g, '');
   input.value = '';
   if (raw === '') return;
   queue.push(raw);
-  if (working) show('Order #' + raw + ' is next in line.', true);
+  if (working) show(raw + ' is next in line.', true);
   else workQueue();
 }
 
@@ -479,16 +528,16 @@ async function printOrder(raw) {
   let d;
   try {
     const r = await fetch(location.pathname, {
-      method: 'POST', body: new URLSearchParams({ order: raw }), credentials: 'same-origin',
+      method: 'POST', body: new URLSearchParams({ code: raw }), credentials: 'same-origin',
     });
     d = await r.json();
   } catch (e) {
-    show('Order #' + raw + ': lookup failed — ' + e.message, false);
+    show(raw + ': lookup failed — ' + e.message, false);
     return;
   }
   if (!d.ok) { show(d.error || 'Lookup failed.', false); return; }
 
-  const who = d.name + ' — ' + d.group + ' (Order #' + d.order_id + ')';
+  const who = d.name + ' — ' + d.group + ' (' + d.ref + ')';
   drawLabel(preview, d);
   preview.style.display = 'block';
   if (QL1100.connected()) {

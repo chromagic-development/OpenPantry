@@ -41,6 +41,7 @@
 $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
+require_once __DIR__ . '/../delivery/db.php'; // orderFormFollowNameNote(): merges reach the delivery item list
 requireLogin();
 $db = getDB();
 
@@ -112,7 +113,7 @@ function opNum(float $v): string {
 // per-table tally for the result banner.
 function opMergeName(PDO $db, string $src, string $dst): array {
     $n = ['scans' => 0, 'upcs' => 0, 'plus' => 0,
-          'inventory' => 'none', 'alerts' => 0, 'alerts_dropped' => 0];
+          'inventory' => 'none', 'alerts' => 0, 'alerts_dropped' => 0, 'oamaps' => 0];
 
     $db->beginTransaction();
     try {
@@ -127,6 +128,12 @@ function opMergeName(PDO $db, string $src, string $dst): array {
         $st = $db->prepare("UPDATE produce_lookup SET generic_name = ? WHERE generic_name = ?");
         $st->execute([$dst, $src]);
         $n['plus'] = $st->rowCount();
+
+        // OrderAhead name mappings follow the item, so a later Distribution
+        // Report keeps deducting from the kept name instead of asking again.
+        $st = $db->prepare("UPDATE orderahead_map SET generic_name = ?, updated_at = ? WHERE generic_name = ?");
+        $st->execute([$dst, now(), $src]);
+        $n['oamaps'] = $st->rowCount();
 
         // Inventory: generic_name is the primary key, so a straight rename only
         // works when the kept name has no row. When it does, sum the current
@@ -199,7 +206,7 @@ function opCanDelete(array $r): bool {
 // just checked were empty — so this is the whole cleanup. One transaction, so
 // a name never ends up with its alert still firing against a row that is gone.
 function opDeleteName(PDO $db, string $name): array {
-    $n = ['inventory' => 0, 'alerts' => 0];
+    $n = ['inventory' => 0, 'alerts' => 0, 'oamaps' => 0];
 
     $db->beginTransaction();
     try {
@@ -210,6 +217,12 @@ function opDeleteName(PDO $db, string $name): array {
         $st = $db->prepare("DELETE FROM alerts WHERE generic_name = ?");
         $st->execute([$name]);
         $n['alerts'] = $st->rowCount();
+
+        // An OrderAhead mapping to a removed item can't deduct anything; drop
+        // it so that ItemName is asked about again on the next upload.
+        $st = $db->prepare("DELETE FROM orderahead_map WHERE generic_name = ?");
+        $st->execute([$name]);
+        $n['oamaps'] = $st->rowCount();
 
         $db->commit();
     } catch (\Throwable $e) {
@@ -254,8 +267,11 @@ if ($action === 'merge') {
             if ($n['alerts'])         $bits[] = $n['alerts'] . ' alert' . ($n['alerts'] === 1 ? '' : 's') . ' moved';
             if ($n['alerts_dropped']) $bits[] = $n['alerts_dropped'] . ' duplicate alert'
                                               . ($n['alerts_dropped'] === 1 ? '' : 's') . ' removed';
+            if ($n['oamaps']) $bits[] = $n['oamaps'] . ' OrderAhead mapping' . ($n['oamaps'] === 1 ? '' : 's') . ' moved';
             $msg = '"' . $src . '" merged into "' . $dst . '" — '
                  . ($bits ? implode(', ', $bits) : 'nothing referenced it') . '.';
+            // The delivery item list (Add/Remove Delivery Items) follows too.
+            $msg .= orderFormFollowNameNote($src, $dst);
             // A unit mismatch means the two rows were counted differently (each
             // vs lb); the sum is still stored, but the operator should check it.
             $su = $before[$src]['unit'] ?? '';
@@ -307,7 +323,10 @@ if ($action === 'delete') {
             if ($n['inventory']) $bits[] = 'inventory row';
             if ($n['alerts'])    $bits[] = $n['alerts'] . ' reorder alert'
                                          . ($n['alerts'] === 1 ? '' : 's');
+            if ($n['oamaps'])    $bits[] = $n['oamaps'] . ' OrderAhead mapping'
+                                         . ($n['oamaps'] === 1 ? '' : 's');
             $msg = '"' . $name . '" removed — ' . implode(' and ', $bits) . ' deleted.';
+            $msg .= orderFormFollowNameNote($name, null);
         } catch (\Throwable $e) {
             $msg = 'Delete failed and was rolled back: ' . $e->getMessage();
             $msgKind = 'error';
@@ -372,6 +391,8 @@ renderNav('dedupe');
       <div class="row" style="align-items:flex-start;">
         <div style="flex:1 1 260px;">
           <label for="source_name">Duplicate — merge this away</label>
+          <input type="search" id="source_filter" class="op-list-filter" autocomplete="off" style="margin-bottom:6px;"
+                 placeholder="Type to filter <?= count($stats) ?> names…" aria-label="Filter the duplicate list">
           <select id="source_name" name="source_name" required onchange="opPreview()">
             <option value="">— Select the duplicate —</option>
             <?php foreach ($stats as $name => $r): ?>
@@ -397,6 +418,8 @@ renderNav('dedupe');
 
         <div style="flex:1 1 260px;">
           <label for="target_name">Keep — everything moves onto this name</label>
+          <input type="search" id="target_filter" class="op-list-filter" autocomplete="off" style="margin-bottom:6px;"
+                 placeholder="Type to filter <?= count($stats) ?> names…" aria-label="Filter the keep list">
           <select id="target_name" name="target_name" onchange="opPreview()">
             <option value="">— Select the name to keep —</option>
             <?php foreach ($stats as $name => $r): ?>
@@ -611,7 +634,55 @@ function opConfirmDelete(form) {
                + 'unit, case sizes and lifetime restock totals on that row. This cannot be undone.');
 }
 
+// Type-to-filter boxes above the two name lists. Each list is rebuilt from
+// its original <option> nodes (which carry the data-* counts the preview
+// reads) rather than hiding options, because older iOS Safari ignores
+// display:none on <option>. Every word typed must appear in the name, so
+// "apple 64" finds "Apple Juice 64 Oz". The current choice is kept when it
+// still matches.
+function opListFilter(selId, inputId) {
+  var sel   = document.getElementById(selId);
+  var input = document.getElementById(inputId);
+  var all   = [].slice.call(sel.options);   // [0] is the placeholder
+  var none  = document.createElement('option');
+  none.disabled = true;
+  function apply() {
+    var keep  = sel.value;
+    var words = input.value.toLowerCase().split(/\s+/).filter(function (w) { return w !== ''; });
+    while (sel.firstChild) sel.removeChild(sel.firstChild);
+    sel.appendChild(all[0]);
+    var shown = 0;
+    for (var i = 1; i < all.length; i++) {
+      var name = all[i].value.toLowerCase();
+      var ok = true;
+      for (var j = 0; j < words.length; j++) {
+        if (name.indexOf(words[j]) === -1) { ok = false; break; }
+      }
+      if (ok) { sel.appendChild(all[i]); shown++; }
+    }
+    if (words.length && !shown) {
+      none.textContent = 'No names match "' + input.value.trim() + '"';
+      sel.appendChild(none);
+    }
+    sel.value = keep;
+    if (sel.value !== keep) sel.value = '';
+    opPreview();
+  }
+  input.addEventListener('input', apply);
+  // Enter in a filter box would submit the merge form.
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' || e.keyCode === 13) e.preventDefault();
+  });
+  // Clear the filter and show every name again.
+  return function reset() { input.value = ''; apply(); };
+}
+var opResetSourceFilter = opListFilter('source_name', 'source_filter');
+var opResetTargetFilter = opListFilter('target_name', 'target_filter');
+
 function opClear() {
+  // Full lists first, so reset() can find a preselected (?merge=) option.
+  opResetSourceFilter();
+  opResetTargetFilter();
   document.getElementById('mergeForm').reset();
   document.getElementById('opPreviewBox').style.display = 'none';
 }
@@ -620,9 +691,13 @@ function opClear() {
 document.querySelectorAll('.op-pick').forEach(function (btn) {
   btn.addEventListener('click', function () {
     var name = btn.getAttribute('data-name');
+    // Show the full list first: a filter that excludes the name would make
+    // the assignment below silently select nothing.
     if (btn.getAttribute('data-role') === 'source') {
+      opResetSourceFilter();
       document.getElementById('source_name').value = name;
     } else {
+      opResetTargetFilter();
       document.getElementById('target_name').value = name;
       document.getElementById('target_new').value  = '';
     }

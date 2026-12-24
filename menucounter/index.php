@@ -307,9 +307,9 @@ $weekLabel = $weekStart . ' - ' . $weekEnd;
 
   <div class="items-grid">
   <?php
-    $orderedCats = ['DAIRY', 'DRY GOODS', 'FROZEN ITEMS', 'SPECIALS', 'PRODUCE', 'OTHER ITEMS'];
-    foreach ($orderedCats as $catName):
-        if (!isset($categories[$catName])) continue;
+    // Order from Admin -> Categories; a name not in that table still shows,
+    // last, so no active item silently drops off the form.
+    foreach (menuCategoryOrder($db, $categories) as $catName):
   ?>
     <div class="cat-block">
       <h3><?= htmlspecialchars($catName) ?></h3>

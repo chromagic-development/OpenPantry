@@ -1,7 +1,6 @@
 <?php
-// Code 128 (subset B) barcodes as inline SVG, for printing order numbers that
-// a handheld scanner can read back (the Packing & Delivery List's order
-// barcode feeds delivery/label/). SVG keeps the bars sharp at any print
+// Code 128 (subset B) barcodes as inline SVG, for printing client address
+// barcodes that a handheld scanner can read back into delivery/label/. SVG keeps the bars sharp at any print
 // resolution and needs no image library or outside service.
 
 // Bar/space widths, in modules, of each Code 128 symbol value 0–105, then the
@@ -48,6 +47,38 @@ function code128Bars(string $text): array {
 // An <svg> of $text as a Code 128 barcode, $widthIn inches wide (quiet zones
 // included) and $heightIn tall. The bars stretch with the width, so keep a
 // module (width / modules) at about 0.012in or more for scanners to read it.
+// A client's address barcode: "C" and the client id (C12), which the label
+// station (delivery/label/) looks up to print that client's address label
+// straight from the client list. Printed on the Delivery Order Form, the
+// Packing & Delivery List and the OrderAhead barcode sheet, each with the
+// "CLIENT #12" caption under it. The caption is also what the AI upload
+// (process_upload.php) reads to tell whose order form a page is.
+function deliveryClientBarcodeText(int $clientId): string {
+    return 'C' . $clientId;
+}
+
+function deliveryClientBarcodeHtml(int $clientId, float $widthIn = 1.6, float $heightIn = 0.45): string {
+    return '<div class="client-barcode">'
+         . code128Svg(deliveryClientBarcodeText($clientId), $widthIn, $heightIn)
+         . '<div class="client-barcode-cap">CLIENT #' . $clientId . '</div>'
+         . '</div>';
+}
+
+// Styles for deliveryClientBarcodeHtml(), for a page's <style> block.
+const DELIVERY_CLIENT_BARCODE_CSS = '
+  .client-barcode { flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; }
+  .client-barcode-cap {
+    margin-top: 3px; font-family: "Courier New", monospace; font-size: 11pt;
+    font-weight: 800; letter-spacing: 1px; white-space: nowrap;
+  }
+  /* The client\'s delivery group, large and bold in a rounded box. */
+  .group-box {
+    flex: 0 0 auto; border: 3px solid #000; border-radius: 8px;
+    padding: 0.04in 0.16in; font-size: 30pt; font-weight: 800; line-height: 1.05;
+    white-space: nowrap;
+  }
+';
+
 function code128Svg(string $text, float $widthIn = 1.8, float $heightIn = 0.45): string {
     $b = code128Bars($text);
     $rects = '';

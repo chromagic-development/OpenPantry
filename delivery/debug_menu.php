@@ -122,7 +122,7 @@ foreach ($configRows as $r) {
         if (!isset($invByLc[$lc])) $cfgNotInInv[] = $r;
     }
 }
-$invNotInCfg = []; // inventory rows with no matching config_item (these fall through to PRODUCE/DRY GOODS)
+$invNotInCfg = []; // inventory rows with no matching config_item (never offered on the delivery menu)
 foreach ($inventoryRows as $r) {
     $lc = strtolower($r['generic_name']);
     if (!isset($cfgByLc[$lc])) {
@@ -186,7 +186,7 @@ renderNav('delivery');
       <div class="ok">✅ <code>menucounter/picklist.db</code> is loaded
         (<?= count($configRows) ?> rows in <code>config_items</code><?= $configErr ? ', error: ' . htmlspecialchars($configErr) : '' ?>).</div>
     <?php else: ?>
-      <div class="warn">⚠ <code>menucounter/picklist.db</code> could not be opened — every menu item will fall through to the inventory-only branch (qty=1).</div>
+      <div class="warn">⚠ <code>menucounter/picklist.db</code> could not be opened — the delivery menu will be empty, since it only offers order-form items.</div>
     <?php endif; ?>
     <div class="ok"><code>openpantry.db.inventory</code>: <?= count($inventoryRows) ?> in-stock row(s).</div>
   </details>
@@ -306,7 +306,7 @@ renderNav('delivery');
   <details class="section" open>
     <summary>5. Mismatches</summary>
     <h3 style="font-size:.9rem; margin: 10px 0 4px;">5a. <code>config_items</code> matched to inventory but flagged <strong>inactive</strong> or <strong>unavailable</strong></h3>
-    <p style="font-size:.8rem; color:#777;">These rows look right at first glance — the name lines up with an in-stock inventory row — but the kiosk + upload won't see them because <code>buildDeliveryItems()</code> selects <code>WHERE active = 1</code> and skips <code>unavailable = 1</code>. As a result the matching inventory row falls through as inv-only and stores qty=1, weight=NULL.</p>
+    <p style="font-size:.8rem; color:#777;">These rows look right at first glance — the name lines up with an in-stock inventory row — but the kiosk + upload won't see them because <code>buildDeliveryItems()</code> selects <code>WHERE active = 1</code> and skips <code>unavailable = 1</code>. The matching inventory row is not offered either.</p>
     <?php
       $visible = array_values(array_filter($cfgInactiveButLinked, function ($r) use ($filterLc) {
           return keep($filterLc, $r['item_name']);
@@ -358,7 +358,7 @@ renderNav('delivery');
     <?php endif; ?>
 
     <h3 style="font-size:.9rem; margin: 14px 0 4px;">5c. In-stock <code>inventory</code> rows with NO matching <code>config_items</code> row</h3>
-    <p style="font-size:.8rem; color:#777;">These show up on the menu, but as inventory-only items (Match = inv) — factor not applied. Variants of a has_detail config row are noted in the right column.</p>
+    <p style="font-size:.8rem; color:#777;">These are NOT offered on the delivery menu: only items on the PantryPrep order-form item list (Admin → Manage Items) with a category are. Add a matching item there to offer one. Variants of a has_detail config row are noted in the right column.</p>
     <?php
       $visible = array_values(array_filter($invNotInCfg, function ($r) use ($filterLc) {
           return keep($filterLc, $r['generic_name']);

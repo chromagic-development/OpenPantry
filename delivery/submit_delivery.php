@@ -21,6 +21,7 @@ $adults   = (int)($_POST['adults']   ?? 1);
 $children = (int)($_POST['children'] ?? 0);
 $selected = $_POST['item'] ?? [];
 $sizes    = $_POST['size'] ?? [];
+$amounts  = $_POST['amt'] ?? []; // key => hand-adjusted Qty / Weight (kiosk amount panel)
 $clientId = (int)($_POST['client_id'] ?? 0); // 0 = ad-hoc
 
 if (!is_array($selected) || empty($selected)) {
@@ -28,8 +29,9 @@ if (!is_array($selected) || empty($selected)) {
     exit;
 }
 if (!is_array($sizes)) $sizes = [];
+if (!is_array($amounts)) $amounts = [];
 
-$result = persistDeliveryOrder($db, $pdb, $clientId, $group, $adults, $children, $selected, $sizes);
+$result = persistDeliveryOrder($db, $pdb, $clientId, $group, $adults, $children, $selected, $sizes, $amounts);
 if (!$result['ok']) {
     echo json_encode(['ok' => false, 'error' => $result['error']]);
     exit;

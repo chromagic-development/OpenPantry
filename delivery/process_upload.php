@@ -8,12 +8,19 @@
 //             Pass B: category-by-category with explicit per-category
 //                     counts, temperature 0.3
 //           Each pass returns JSON of the shape
-//           { client_id, items: [{form_name, status}, …] }. The server
-//           OR-s the per-item verdicts and persists every item either
-//           pass saw as "checked" or "unsure" via persistDeliveryOrder()
-//           — same path the kiosk uses, so orders show up labeled
-//           "DELIVERY" in orders_listing.php and the items deduct from
-//           inventory.
+//           { client_id, page, pages, items: [{form_name, status}, …] }.
+//           The server OR-s the per-item verdicts and persists every item
+//           either pass saw as "checked" or "unsure" via
+//           persistDeliveryOrder() — same path the kiosk uses, so orders
+//           show up labeled "DELIVERY" in orders_listing.php and the items
+//           deduct from inventory.
+//
+// A client's form is one page, or several ("Page 1 of 3", "Page 2 of 3", …,
+// see print_menus.php) when its menu won't fit one page at full size. Pages
+// are read one at a time, then grouped by CLIENT #N: all of a client's pages
+// in the PDF make one order. A form missing any of its pages in the upload is
+// refused rather than recorded part-read, since the client would then count
+// as delivered and the other pages could no longer be added.
 //
 // Independence is the whole point of the two-pass strategy. Two
 // identical-prompt + temperature-0 passes return near-identical output
@@ -39,6 +46,10 @@ $db  = getDB();
 $pdb = picklistDB();
 
 // ── Helpers ────────────────────────────────────────────────────────────────
+
+// The most pages one client's form is taken to have. A long menu at 12pt runs
+// to three or four; a read of more than this is a misread page count.
+const MAX_FORM_PAGES = 12;
 
 function findGhostscript(): ?string {
     $override = trim((string)setting('ghostscript_bin', ''));
@@ -103,9 +114,16 @@ function callOpenAIVision(string $apiKey, string $model, string $userPrompt, str
             [
                 'role' => 'system',
                 'content' => 'You read scanned delivery order forms. Each form has a '
-                          .  '"CLIENT #N" badge in the top-right (N is a positive integer). '
+                          .  '"CLIENT #N" caption in the top-right, printed under a barcode '
+                          .  '(N is a positive integer). Beside it is a large boxed delivery '
+                          .  'group code such as "K-2" or "E-1": that is NOT the client number. '
                           .  'Below the client info is a category-organized list of items, '
                           .  'each with a small square checkbox to its LEFT. '
+                          .  'A long form is printed on several pages: each then says '
+                          .  '"Page X of Y" (e.g. "Page 2 of 3") beside its "Delivery Order Form" '
+                          .  'title and shows the same CLIENT #N, and each lists only part of '
+                          .  'the items (a category carried over from the previous page is '
+                          .  'headed "(continued)"). '
                           .  ''
                           .  'A checkbox is MARKED if the printed square contains any '
                           .  'deliberate ink — including a check (✓), an X, a slash, a dot, '
@@ -114,8 +132,8 @@ function callOpenAIVision(string $apiKey, string $model, string $userPrompt, str
                           .  'pen lines that cross the page but do not land inside the box '
                           .  'are NOT marked. '
                           .  ''
-                          .  'You MUST enumerate EVERY item on the form, in the exact order '
-                          .  'and with the exact form_name strings provided in the user '
+                          .  'You MUST enumerate EVERY item printed on the page, in the exact '
+                          .  'order and with the exact form_name strings provided in the user '
                           .  'message — do not skip any item, do not invent names, do not '
                           .  'merge or rename. Pair each item with a status: "checked", '
                           .  '"unchecked", or "unsure" (use "unsure" only when the mark is '
@@ -168,7 +186,8 @@ function rmrf(string $dir): void {
 
 // ── POST: process the uploaded PDF ─────────────────────────────────────────
 
-$results = null; // per-page outcome rows for the summary
+$results   = null; // per-client (or unreadable-page) outcome rows for the summary
+$pagesRead = 0;
 $fatal   = null; // hard pre-flight error
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $apiKey = trim((string)setting('openai_api_key', ''));
@@ -234,16 +253,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // weak spot is items in the middle of a long list, where attention
         // tends to thin out (~30+ items per page is enough to trigger this
         // on gpt-4o).
+        // Both passes ask for the page marker of a form of several pages, so
+        // the server can join the pages and notice one missing.
+        $pageJson = ' "page": <the X of a printed "Page X of Y", or 1 if there is none>,'
+                  . ' "pages": <the Y of a printed "Page X of Y", or 1 if there is none>,';
         $userPromptA =
             "Today's menu — these are the EXACT strings printed on the form, in printed "
-          . "order. You must return one entry per item, using these strings verbatim:\n\n"
+          . "order. You must return one entry per item printed on this page, using these "
+          . "strings verbatim:\n\n"
           . $menuPrompt . "\n"
           . "Return JSON of the form:\n"
-          . '{"client_id": <integer N from the CLIENT #N badge>,'
+          . '{"client_id": <integer N from the CLIENT #N caption under the barcode>,'
+          . $pageJson
           . ' "items": [{"form_name": "<exact string from above>", "status": "checked|unchecked|unsure"}, …]}.'
           . "\n\n"
           . "Rules:\n"
-          . "  - Include EVERY menu item from the list above, in order, even if unchecked.\n"
+          . "  - Include EVERY menu item from the list above that is printed on this page,\n"
+          . "    in order, even if unchecked. A one-page form prints the whole list. A page\n"
+          . "    marked \"Page X of Y\" (e.g. \"Page 2 of 3\") prints only part of it: leave\n"
+          . "    out the items printed on the form's other pages.\n"
           . "  - status is \"checked\" if the printed square has ANY deliberate ink in it\n"
           . "    (check, X, slash, dot, scribble, solid fill — all count).\n"
           . "  - status is \"unchecked\" if the printed square is empty.\n"
@@ -277,12 +305,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           . "Categories and items (exact strings, exact counts):\n\n"
           . $menuPromptCounted . "\n"
           . "Return JSON of the form:\n"
-          . '{"client_id": <integer N from the CLIENT #N badge>,'
+          . '{"client_id": <integer N from the CLIENT #N caption under the barcode>,'
+          . $pageJson
           . ' "items": [{"form_name": "<exact string>", "status": "checked|unchecked|unsure"}, …]}.'
           . "\n\n"
           . "Rules:\n"
-          . "  - Your items array MUST contain exactly the listed item count for each\n"
-          . "    category (totals shown above). Count your output before returning.\n"
+          . "  - On a one-page form your items array MUST contain exactly the listed item\n"
+          . "    count for each category (totals shown above). Count your output before\n"
+          . "    returning.\n"
+          . "  - A page marked \"Page X of Y\" (e.g. \"Page 2 of 3\") prints only part of\n"
+          . "    the menu. Examine every category printed on it (one headed\n"
+          . "    \"(continued)\" began on an earlier page) and every item printed under\n"
+          . "    each, and leave out the items printed on the form's other pages.\n"
           . "  - status is \"checked\" if the box contains ANY deliberate ink (check, X,\n"
           . "    slash, dot, scribble, fully blacked-out fill).\n"
           . "  - status is \"unchecked\" only when the box is clearly empty.\n"
@@ -298,6 +332,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         ];
 
         $results = [];
+        $pagesRead = count($pages);
         if ($fatal === null) {
             // Local helper: parse one AI response into a [form_name => status]
             // map. Tolerates the legacy bare-string response shape (treats
@@ -320,9 +355,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 return $map;
             };
 
+            // ── Phase 1: read each page ─────────────────────────────────
+            // A good read keeps the client id, the page marker ("Page X of
+            // Y"; 1 of 1 when there is none) and the items its passes include.
+            $reads = [];
             foreach ($pages as $idx => $imagePath) {
                 $pageNum = $idx + 1;
-                $row = ['page' => $pageNum, 'status' => '', 'detail' => '', 'client_id' => null, 'items' => []];
 
                 // Two-pass union strategy with INDEPENDENT passes. Vision
                 // models miss roughly 10–15% of hand-marked checkboxes per
@@ -336,6 +374,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // paper before items leave the pantry.
                 $passes = [];
                 $clientId = 0;
+                $part = 0;
+                $parts = 1;
                 $firstError = null;
                 foreach ($passConfigs as $cfg) {
                     $r = callOpenAIVision($apiKey, $model, $cfg['prompt'], $imagePath, $cfg['temperature']);
@@ -346,26 +386,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                     $data = $r['data'];
                     if ($clientId === 0) $clientId = (int)($data['client_id'] ?? 0);
+                    if ($part === 0) $part = (int)($data['page'] ?? 0);
+                    $parts = max($parts, (int)($data['pages'] ?? 1));
                     $passes[] = $parseAiItems($data['items'] ?? []);
                 }
                 if (empty($passes)) {
-                    $row['status'] = 'error';
-                    $row['detail'] = 'OpenAI: ' . ($firstError ?? 'unknown error');
-                    $results[] = $row;
+                    $reads[] = ['page' => $pageNum, 'error' => 'OpenAI: ' . ($firstError ?? 'unknown error')];
                     continue;
                 }
-                $row['client_id'] = $clientId;
-
-                if ($clientId <= 0) { $row['status'] = 'error'; $row['detail'] = 'No CLIENT #N detected.'; $results[] = $row; continue; }
-
-                $cStmt = $db->prepare("SELECT id, grp, adults, children, delivered_at FROM delivery_clients WHERE id = ?");
-                $cStmt->execute([$clientId]);
-                $client = $cStmt->fetch();
-                if (!$client) { $row['status'] = 'error'; $row['detail'] = "Client #$clientId not found."; $results[] = $row; continue; }
-                if ($client['delivered_at']) {
-                    $row['status'] = 'skipped';
-                    $row['detail'] = "Client #$clientId already has a delivery this round — reset them first to re-process.";
-                    $results[] = $row;
+                if ($clientId <= 0) {
+                    $reads[] = ['page' => $pageNum, 'error' => 'No CLIENT #N detected.'];
                     continue;
                 }
 
@@ -376,7 +406,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 //                              (a missed-checkbox pass shouldn't
                 //                              negate a positive sighting)
                 //   - all passes "unchecked" -> skip
-                $itemKeys = []; $sizesByKey = []; $matched = []; $unsure = [];
+                // A page of a form of several pages lists only some items; the
+                // rest get no votes here and come from the other pages.
+                $include = []; $unsure = [];
                 foreach ($flatMenu as $menuRow) {
                     $key = strtolower($menuRow['form_name']);
                     $votes = [];
@@ -389,23 +421,108 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $anyUnsure    = in_array('unsure',    $votes, true);
                     $anyUnchecked = in_array('unchecked', $votes, true);
 
-                    $include = $anyChecked || $anyUnsure;
-                    if (!$include) continue;
+                    if (!$anyChecked && !$anyUnsure) continue;
+                    $include[$key] = true;
                     // Flag when the two passes disagreed (or any pass said unsure)
                     // so staff can spot-check before the items leave the pantry.
-                    $needsReview = $anyUnsure || ($anyChecked && $anyUnchecked);
+                    if ($anyUnsure || ($anyChecked && $anyUnchecked)) $unsure[$key] = true;
+                }
+                $reads[] = [
+                    'page'      => $pageNum,
+                    'client_id' => $clientId,
+                    // MAX_FORM_PAGES caps a misread total (a stray "Page 1 of
+                    // 92") that would otherwise demand pages that don't exist.
+                    'part'      => max(1, $part),
+                    'parts'     => min(MAX_FORM_PAGES, max(1, $parts, $part)),
+                    'include'   => $include,
+                    'unsure'    => $unsure,
+                ];
+            }
 
+            // ── Phase 2: one order per client ───────────────────────────
+            // All of a client's pages in this PDF (every page of a form of
+            // several, or a one-page form scanned twice) make one order: the
+            // union of the items marked on each.
+            $byClient = []; // client id => its page reads, in page order
+            foreach ($reads as $rd) {
+                if (isset($rd['error'])) {
+                    $results[] = ['pages' => [$rd['page']], 'status' => 'error', 'detail' => $rd['error'],
+                                  'client_id' => null, 'items' => []];
+                    continue;
+                }
+                $byClient[$rd['client_id']][] = $rd;
+            }
+            $unreadPages = 0;
+            foreach ($reads as $rd) if (isset($rd['error'])) $unreadPages++;
+
+            foreach ($byClient as $clientId => $group) {
+                $pageNums = [];
+                $parts = 1;
+                $seen  = []; // the form's page numbers read from this PDF
+                foreach ($group as $g) {
+                    $pageNums[] = $g['page'];
+                    $parts = max($parts, $g['parts']);
+                    $seen[$g['part']] = true;
+                }
+                $row = ['pages' => $pageNums, 'status' => '', 'detail' => '', 'client_id' => $clientId, 'items' => []];
+
+                $cStmt = $db->prepare("SELECT id, grp, adults, children, delivered_at, orderahead FROM delivery_clients WHERE id = ?");
+                $cStmt->execute([$clientId]);
+                $client = $cStmt->fetch();
+                if (!$client) { $row['status'] = 'error'; $row['detail'] = "Client #$clientId not found."; $results[] = $row; continue; }
+                if ((int)($client['orderahead'] ?? 0) === 1) {
+                    $row['status'] = 'skipped';
+                    $row['detail'] = "Client #$clientId is an OrderAhead client, outside the delivery rotation — no order recorded.";
+                    $results[] = $row;
+                    continue;
+                }
+                if ($client['delivered_at']) {
+                    $row['status'] = 'skipped';
+                    $row['detail'] = "Client #$clientId already has a delivery this round — reset them first to re-process.";
+                    $results[] = $row;
+                    continue;
+                }
+                // A form of several pages needs every one: recording part of
+                // it would mark the client delivered, and the missing pages
+                // could then no longer be added. Missing pages are found by
+                // number, so a page scanned twice can't stand in for another.
+                $missing = [];
+                for ($n = 1; $n <= $parts; $n++) if (!isset($seen[$n])) $missing[] = $n;
+                if ($missing) {
+                    $row['status'] = 'error';
+                    $row['detail'] = "Client #$clientId's form has $parts pages, but page"
+                                   . (count($missing) === 1 ? ' ' : 's ')
+                                   . implode(', ', $missing)
+                                   . (count($missing) === 1 ? ' was' : ' were')
+                                   . " not read from this PDF — no order recorded. "
+                                   . ($unreadPages ? 'If a page below could not be read, rescan it. ' : '')
+                                   . "Upload all of the form's pages together.";
+                    $results[] = $row;
+                    continue;
+                }
+
+                $include = []; $unsureKeys = [];
+                foreach ($group as $g) {
+                    $include    += $g['include'];
+                    $unsureKeys += $g['unsure'];
+                }
+                $itemKeys = []; $sizesByKey = []; $matched = []; $unsure = [];
+                foreach ($flatMenu as $menuRow) {
+                    $key = strtolower($menuRow['form_name']);
+                    if (!isset($include[$key])) continue;
                     $itemKeys[] = $menuRow['key'];
                     if ($menuRow['size'] !== null) $sizesByKey[$menuRow['key']] = $menuRow['size'];
                     $matched[] = $menuRow['form_name'];
-                    if ($needsReview) $unsure[] = $menuRow['form_name'];
+                    if (isset($unsureKeys[$key])) $unsure[] = $menuRow['form_name'];
                 }
                 $row['items']  = $matched;
                 $row['unsure'] = $unsure;
 
                 if (empty($itemKeys)) {
                     $row['status'] = 'error';
-                    $row['detail'] = 'No items checked on this page (per AI read).';
+                    $row['detail'] = count($group) === 1
+                        ? 'No items checked on this page (per AI read).'
+                        : 'No items checked on these pages (per AI read).';
                     $results[] = $row;
                     continue;
                 }
@@ -423,11 +540,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     continue;
                 }
                 $row['status']   = 'ok';
-                $row['detail']   = sprintf('Order #%d · %d items written', $save['order_id'], count($save['lines']));
+                $row['detail']   = sprintf('Order #%d · %d items written', $save['order_id'], count($save['lines']))
+                                 . ($parts > 1 ? " · all $parts pages of the form combined" : '')
+                                 . (count($group) > $parts ? ' · ' . count($group) . " pages were scanned for this $parts-page form; their marks were combined" : '');
                 $row['matched']  = $matched;
                 $row['order_id'] = $save['order_id'];
                 $results[] = $row;
             }
+            // Summary rows in page order.
+            usort($results, function ($a, $b) { return $a['pages'][0] <=> $b['pages'][0]; });
         }
         rmrf($work);
     }
@@ -448,15 +569,15 @@ renderNav('delivery');
 
   <?php if ($results !== null && $fatal === null): ?>
     <div class="card">
-      <h2>Processed <?= count($results) ?> page<?= count($results) === 1 ? '' : 's' ?></h2>
+      <h2>Processed <?= (int)$pagesRead ?> page<?= $pagesRead === 1 ? '' : 's' ?></h2>
       <table class="data">
         <thead>
-          <tr><th>Page</th><th>Client</th><th>Status</th><th>Detail</th></tr>
+          <tr><th>Page(s)</th><th>Client</th><th>Status</th><th>Detail</th></tr>
         </thead>
         <tbody>
           <?php foreach ($results as $r): ?>
             <tr>
-              <td><?= (int)$r['page'] ?></td>
+              <td style="white-space:nowrap;"><?= htmlspecialchars(implode(', ', $r['pages'])) ?></td>
               <td><?= $r['client_id'] ? '#' . (int)$r['client_id'] : '—' ?></td>
               <td>
                 <?php
@@ -484,7 +605,7 @@ renderNav('delivery');
         </tbody>
       </table>
       <p style="margin-top:14px; font-size:.85rem; color:#666;">
-        Successful pages were written as delivery orders and deducted from inventory.
+        Each client's pages were written as one delivery order and deducted from inventory.
         They appear in the orders report tagged <strong>Delivery</strong>.
       </p>
     </div>
@@ -493,9 +614,13 @@ renderNav('delivery');
   <div class="card">
     <h2>Upload a scanned PDF</h2>
     <p style="color:#555; font-size:.9rem;">
-      The PDF should contain one printed delivery-menu page per client, with
-      checkboxes filled by hand in black ink. Each page must still show its
-      "CLIENT #N" badge — that's how the AI identifies whose order it is.
+      The PDF should contain each client's printed delivery menu, with
+      checkboxes filled by hand in black ink: one page, or several for a long
+      menu (marked "Page 1 of 3", "Page 2 of 3" and so on). Put every page of a
+      client's menu in the same PDF; they're combined into one order, and a
+      menu missing any of its pages isn't recorded. Each page must still show
+      its "CLIENT #N" under the barcode in the top-right — that's how the AI
+      identifies whose order it is.
     </p>
     <form method="post" enctype="multipart/form-data" action="process_upload.php">
       <div class="row" style="align-items:end;">

@@ -191,7 +191,8 @@ TotalOrderReq = max(0, ParLevel − LatestInventoryCount)
 Per-item lead-time alerts show as banners on the Order Now report when an
 item's projected days-of-stock drops below its threshold. Tick an alert's
 **Email** box and a scheduled job (`cron_reorder_alerts.php`) mails a digest of
-triggered items to the administrator, throttled to at most once per ~20 hours.
+items that are down to the alert's own **Days of Stock** (default 2, separate
+from its lead time) to the administrator, throttled to at most once per ~20 hours.
 Email goes out via authenticated SMTP when configured, otherwise PHP `mail()`.
 The SMTP client in `mailer.php` is self-contained — no libraries.
 The "Email Order" features uses Gmail or you can alternatively "Print Order".

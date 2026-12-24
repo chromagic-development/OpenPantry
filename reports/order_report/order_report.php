@@ -28,7 +28,10 @@
 // — then rescaled by √(openDays(LT)/LT) so the identity above still holds. A
 // closed Saturday is schedule rather than demand noise, and counting its zero
 // as volatility inflated safety stock badly (>5x on steady produce). A pantry
-// that distributes 7 days a week is unaffected. LT = user-selectable Lead Time;
+// that distributes 7 days a week is unaffected. LT = user-selectable Lead Time,
+// the days of demand an order covers: the supplier's delivery time when
+// ordering as needed, or order interval + delivery days when ordering on a
+// fixed schedule (the periodic-review protection interval R + L);
 // Z = `safety_z` (1.65 ≈ 95% confidence).
 //
 // All of the above is denominated in the unit the pantry stocks and scans the
@@ -120,14 +123,19 @@ if (isset($_GET['submitted'])) {
 // and the cron mailer (cron_reorder_alerts.php) compute identical results.
 // The "Generate Email" / "Restock Now" payloads are built client-side from
 // whichever per-row "Restock" checkboxes are ticked.
-$rows = op_report_rows($db, [
+//
+// Built unfiltered, then narrowed to the Produce Only / Purchased Only view:
+// the Reorder Alerts item picker below uses $allRows, so an alert can be added
+// for any item whichever view the table is in. Everything else — the table,
+// the reminders, storage, the order buttons — uses the filtered $rows as before.
+$allRows = op_report_rows($db, [
     'lead_time'       => $leadTime,
     'velocity_window' => $velWindow,
     'z'               => $z,
     'ignore_stock'    => $ignoreStock,
     'ignore_events'   => $ignoreEvents,
-    'produce_only'    => $produceOnly,
-    'purchased_only'  => $purchasedOnly,
+    'produce_only'    => false,
+    'purchased_only'  => false,
     // Always on for the page. The report is built from scan history, so an item
     // the pantry has never scanned would otherwise have no row at all and no way
     // to be ordered from here. It carries no forecast either way — it simply
@@ -136,6 +144,7 @@ $rows = op_report_rows($db, [
     // trigger a reorder alert, so listing it there would be noise.
     'include_unscanned' => true,
 ]);
+$rows = op_report_filter_rows($allRows, $produceOnly, $purchasedOnly);
 
 // Storage capacity. The cubic feet an order needs are summed client-side from
 // the ticked rows (they change with every click), but what's already accounted
@@ -190,9 +199,16 @@ $alerts = [];
 // column starts ticked on exactly these rows (see the checkbox below).
 $alertOrderNames = [];
 foreach ($alertEntries as $a) {
-    $alerts[] = "<strong>" . htmlspecialchars($a['name']) . "</strong>: only "
-        . $a['days_text'] . " days of stock — order at least "
-        . $a['order_text'] . " " . htmlspecialchars($a['unit']);
+    $alerts[] = "<strong>" . htmlspecialchars($a['name']) . "</strong>: "
+        . $a['days_phrase'] . " — order "
+        . $a['order_text'] . " " . htmlspecialchars($a['unit']) . " "
+        . $a['cover_phrase']
+        // The same order over the Lead Time box, when it differs from the
+        // alert's own lead time.
+        . ($a['box_order_text'] !== ''
+            ? " or order " . $a['box_order_text'] . " " . htmlspecialchars($a['unit']) . " "
+              . $a['box_cover_phrase']
+            : '');
     if ((float)$a['order'] > 0) $alertOrderNames[$a['name']] = true;
 }
 
@@ -273,10 +289,15 @@ renderNav('report');
 
   <div class="card no-print">
     <h2>Parameters</h2>
-    <form method="get" class="row">
+    <!-- action="?" rather than none: with no action a GET form submits to the
+         current URL *including its fragment*, so after an alert change (which
+         lands on #reorder-alerts) Recalculate reloaded scrolled down to the
+         alerts. "?" resolves to this page with no fragment, so it opens at the
+         top. -->
+    <form method="get" action="?" class="row">
       <input type="hidden" name="submitted" value="1">
       <div>
-        <label for="lt">Lead Time (days)</label>
+        <label for="lt" title="How many days of demand each order has to cover. Ordering on a fixed schedule with quick delivery: days between orders + days to deliver (weekly, delivered next day = 8). Ordering as needed from a slower supplier: days from placing the order to delivery.">Lead Time (days)</label>
         <input type="number" id="lt" name="lead_time" min="1" max="365" value="<?= $leadTime ?>">
       </div>
       <div>
@@ -361,8 +382,13 @@ renderNav('report');
       the pantry has never scanned have no demand history to forecast from at
       all; they're listed too, marked
       <span title="never scanned">&empty;</span> with empty model columns, so
-      they can be ordered by hand. The Lead Time above applies to items
-      without a reorder alert; an item with an alert switched On orders over
+      they can be ordered by hand. Lead Time is how many days of demand each
+      order has to cover, and either way of ordering fits it: on a fixed
+      schedule with quick delivery, enter the days between orders plus the
+      days to deliver (weekly orders delivered next day = 8); ordering as
+      needed from a slower supplier, enter the days from placing the order to
+      delivery. The Lead Time above applies to items
+      without a reorder alert; an item with a reorder alert orders over
       the alert's own lead time instead (marked <em>LT&nbsp;n</em> after the
       name). Adjust velocity window and Z under
       <a href="../../settings/">Settings</a>.
@@ -370,20 +396,23 @@ renderNav('report');
     <p id="orderMsg" style="font-size:.85rem; font-weight:700; margin-top:8px;"></p>
   </div>
 
-  <div class="card no-print">
+  <!-- api_alert.php redirects back to #reorder-alerts after every change. -->
+  <div class="card no-print" id="reorder-alerts" style="scroll-margin-top:12px;">
     <h2>Reorder Alerts</h2>
     <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
-      A reminder shows on this page whenever an item's projected days-of-stock
-      falls below its alert lead time. Lead time here is the fulfillment window
-      you want to leave for the supplier, and while the alert is On it is also
-      the lead time the item's order covers, in place of the Lead Time box
-      above. Tick <strong>Email</strong> on an alert
+      A reminder shows on this page whenever an item's predicted
+      &ldquo;days of stock&rdquo; falls below its alert
+      &ldquo;Lead Time (days)&rdquo;. You can specify a custom lead time for
+      each item to match your order/delivery cycle. Tick <strong>Email</strong> on an alert
       to also have the reorder reminder emailed to the administrator
       <?php $adminEmail = trim((string)(setting('admin_email', '') ?? '')); ?>
       <?php if ($adminEmail !== ''): ?>
         (<strong><?= htmlspecialchars($adminEmail) ?></strong>)
       <?php endif; ?>
-      by the scheduled reorder-alert job (see Settings → Email Notifications).
+      by the scheduled reorder-alert job (see Settings → Email Notifications)
+      once the item is down to its &ldquo;Days of Stock&rdquo;.
+      If days of stock &lt; days until your next regular order/delivery day
+      for an item, then consider topping it up to prevent a stockout.
     </p>
     <?php if ($adminEmail === ''): ?>
       <div class="banner warn" style="margin-bottom:12px;">
@@ -393,16 +422,20 @@ renderNav('report');
         </div>
       </div>
     <?php endif; ?>
-    <form method="post" action="../../api_alert.php" class="row" style="margin-bottom:14px;">
+    <!-- Bottom-aligned so the Item list lines up with the other inputs even
+         though its column carries the filter box above it. -->
+    <form method="post" action="../../api_alert.php" class="row" style="margin-bottom:14px; align-items:flex-end;">
       <input type="hidden" name="action" value="add">
       <div style="flex:2 1 220px;">
-        <label>Item</label>
-        <select name="generic_name" required>
+        <label for="alertItem">Item</label>
+        <input type="search" id="alertItemFilter" autocomplete="off" style="margin-bottom:6px;"
+               placeholder="Type to filter <?= count($allRows) ?> items…" aria-label="Filter the item list">
+        <select id="alertItem" name="generic_name" required>
           <option value="">— select —</option>
           <?php
-          // $rows is ordered by order request (largest first) for the
-          // recommendations table; the dropdown lists the same items a→z.
-          $alertItems = array_column($rows, 'name');
+          // Every item, not just the ones the Produce Only / Purchased Only view
+          // is showing ($allRows is unfiltered), listed a→z.
+          $alertItems = array_column($allRows, 'name');
           usort($alertItems, 'strcasecmp');
           ?>
           <?php foreach ($alertItems as $n): ?>
@@ -414,31 +447,89 @@ renderNav('report');
         <label>Lead Time (days)</label>
         <input type="number" name="lead_time_days" min="1" value="<?= $leadTime ?>" required>
       </div>
+      <div>
+        <label title="Email the reminder once the item is down to this many days of stock">Days of Stock</label>
+        <input type="number" name="email_days" min="0" max="365" step="1" value="2" required>
+      </div>
       <div style="flex:0 0 120px;">
         <label>&nbsp;</label>
         <button type="submit" class="btn btn-primary btn-block">Add</button>
       </div>
     </form>
+    <script>
+    // Type-to-filter box above the alert Item list — the same behaviour as the
+    // Deduplicate page's name lists. The list is rebuilt from its original
+    // <option> nodes rather than hiding options, because older iOS Safari
+    // ignores display:none on <option>. Every word typed must appear in the
+    // name, so "tuna can" finds "Canned Tuna". The current choice is kept when
+    // it still matches.
+    (function () {
+      var sel   = document.getElementById('alertItem');
+      var input = document.getElementById('alertItemFilter');
+      if (!sel || !input) return;
+      var all  = [].slice.call(sel.options);   // [0] is the placeholder
+      var none = document.createElement('option');
+      none.disabled = true;
+      function apply() {
+        var keep  = sel.value;
+        var words = input.value.toLowerCase().split(/\s+/).filter(function (w) { return w !== ''; });
+        while (sel.firstChild) sel.removeChild(sel.firstChild);
+        sel.appendChild(all[0]);
+        var shown = 0;
+        for (var i = 1; i < all.length; i++) {
+          var name = all[i].value.toLowerCase();
+          var ok = true;
+          for (var j = 0; j < words.length; j++) {
+            if (name.indexOf(words[j]) === -1) { ok = false; break; }
+          }
+          if (ok) { sel.appendChild(all[i]); shown++; }
+        }
+        if (words.length && !shown) {
+          none.textContent = 'No items match "' + input.value.trim() + '"';
+          sel.appendChild(none);
+        }
+        sel.value = keep;
+        if (sel.value !== keep) sel.value = '';
+      }
+      input.addEventListener('input', apply);
+      // Enter in the filter box would submit the Add form.
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.keyCode === 13) e.preventDefault();
+      });
+    })();
+    </script>
     <?php
-    $a = $db->query("SELECT id, generic_name, lead_time_days, enabled, email_enabled FROM alerts ORDER BY generic_name");
+    $a = $db->query("SELECT id, generic_name, lead_time_days, enabled, email_enabled, email_days FROM alerts ORDER BY generic_name");
     $aRows = $a->fetchAll();
     ?>
     <?php if ($aRows): ?>
     <table class="data">
       <thead><tr>
-        <th>Item</th>
-        <th class="num">Lead Time</th>
-        <th>Status</th>
-        <th title="Email this reorder reminder to the administrator">Email</th>
+        <!-- Item soaks up the spare width so the controls sit together on the
+             right instead of being spread across the table. -->
+        <th style="width:100%;">Item</th>
+        <th class="num" style="white-space:nowrap;">Lead Time</th>
+        <th title="Email this reorder reminder to the administrator" style="text-align:center;">Email</th>
+        <th class="num" style="white-space:nowrap;" title="The reminder is emailed once the item is down to this many days of stock">Days of Stock</th>
         <th></th>
       </tr></thead>
       <tbody>
         <?php foreach ($aRows as $row): ?>
           <tr>
             <td><?= htmlspecialchars($row['generic_name']) ?></td>
-            <td class="num"><?= (int)$row['lead_time_days'] ?> days</td>
-            <td><?= $row['enabled'] ? 'On' : 'Off' ?></td>
-            <td>
+            <td class="num">
+              <!-- Saves on change, debounced like Days of Stock below. -->
+              <form method="post" action="../../api_alert.php" style="display:inline; margin:0;">
+                <input type="hidden" name="action" value="set_lead_time">
+                <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
+                <input type="number" name="lead_time_days" min="1" max="365" step="1"
+                       value="<?= (int)$row['lead_time_days'] ?>"
+                       title="Days of demand this item's order covers; the reminder shows when days of stock fall below it"
+                       style="width:70px; text-align:right;"
+                       onchange="var f=this.form; clearTimeout(f._t); f._t=setTimeout(function(){ f.submit(); }, 800);">
+              </form>
+            </td>
+            <td style="text-align:center;">
               <!-- Auto-submits on toggle. The hidden 0 precedes the checkbox so
                    an unchecked box still posts email=0 (last value wins). -->
               <form method="post" action="../../api_alert.php" style="display:inline; margin:0;">
@@ -448,6 +539,20 @@ renderNav('report');
                 <input type="checkbox" name="email" value="1" style="width:auto; cursor:pointer;"
                        onchange="this.form.submit()"
                        <?= $row['email_enabled'] ? 'checked' : '' ?>>
+              </form>
+            </td>
+            <td class="num">
+              <!-- Saves on change. Debounced so stepping with the spinner
+                   arrows saves once, after the clicks stop, rather than
+                   reloading the page on the first click. -->
+              <form method="post" action="../../api_alert.php" style="display:inline; margin:0;">
+                <input type="hidden" name="action" value="set_email_days">
+                <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
+                <input type="number" name="email_days" min="0" max="365" step="1"
+                       value="<?= (int)$row['email_days'] ?>"
+                       title="Email the reminder once the item is down to this many days of stock"
+                       style="width:70px; text-align:right;"
+                       onchange="var f=this.form; clearTimeout(f._t); f._t=setTimeout(function(){ f.submit(); }, 800);">
               </form>
             </td>
             <td>
@@ -575,7 +680,7 @@ renderNav('report');
               // lead time, not the Lead Time box — say so, or the par reads
               // as if it ignored the parameter.
               if (!empty($r['lt_from_alert'])) echo '<span title="Par covers the reorder-alert lead time ('
-                  . (int)$r['lead_time'] . ' days), not the Lead Time box. Turn the alert off to use the box instead." style="color:#8a6d00; font-size:.75rem; white-space:nowrap; cursor:help;">&nbsp;LT&nbsp;'
+                  . (int)$r['lead_time'] . ' days), not the Lead Time box. Remove the alert to use the box instead." style="color:#8a6d00; font-size:.75rem; white-space:nowrap; cursor:help;">&nbsp;LT&nbsp;'
                   . (int)$r['lead_time'] . '</span>';
           ?></td>
           <td><?= htmlspecialchars($r['kind']) ?></td>

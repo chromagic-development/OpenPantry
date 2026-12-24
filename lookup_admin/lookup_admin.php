@@ -4,6 +4,7 @@ $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
 require_once __DIR__ . '/../lookup.php';   // lookupCacheKey() / isStoreItemKey()
+require_once __DIR__ . '/../delivery/db.php'; // orderFormFollowNameNote(): renames reach the delivery item list
 requireLogin();
 $db = getDB();
 
@@ -87,19 +88,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                      UNION SELECT 1 FROM produce_lookup WHERE generic_name=?"
                 );
                 $stillUsed->execute([$prev, $upc, $prev]);
+                $followNote = '';
                 if ($prev !== UNIDENTIFIED_NAME && !$stillUsed->fetchColumn()) {
-                    $db->prepare(
-                        "INSERT INTO inventory (generic_name, count, unit, updated_at)
-                         SELECT ?, count, unit, ? FROM inventory WHERE generic_name=?
-                         ON CONFLICT(generic_name) DO UPDATE SET
-                           count = inventory.count + excluded.count,
-                           updated_at = excluded.updated_at"
-                    )->execute([$gen, now(), $prev]);
-                    $db->prepare("DELETE FROM inventory WHERE generic_name=?")
-                       ->execute([$prev]);
+                    // The new name has no inventory row yet: rename the row
+                    // outright, so it keeps its Deliverable flag, case size
+                    // and other order settings. Otherwise fold the count into
+                    // the existing row (whose settings win) and drop the old.
+                    $hasRow = $db->prepare("SELECT 1 FROM inventory WHERE generic_name=?");
+                    $hasRow->execute([$gen]);
+                    if (!$hasRow->fetchColumn()) {
+                        $db->prepare("UPDATE inventory SET generic_name=?, updated_at=? WHERE generic_name=?")
+                           ->execute([$gen, now(), $prev]);
+                    } else {
+                        $db->prepare(
+                            "UPDATE inventory
+                                SET count = count + COALESCE((SELECT count FROM inventory WHERE generic_name=?), 0),
+                                    updated_at = ?
+                              WHERE generic_name=?"
+                        )->execute([$prev, now(), $gen]);
+                        $db->prepare("DELETE FROM inventory WHERE generic_name=?")
+                           ->execute([$prev]);
+                    }
+                    // Delivery, OrderAhead and event rows are recorded by name
+                    // with no barcode, so renameUPCScans() can't reach them;
+                    // with the old name gone from every code, they follow too
+                    // (otherwise the old name stays on the Inventory page, and
+                    // a no-barcode item, whose history is nearly all of this
+                    // kind, would split its demand in two).
+                    $db->prepare("UPDATE scans SET generic_name=? WHERE generic_name=? AND COALESCE(barcode, '')=''")
+                       ->execute([$gen, $prev]);
+                    // OrderAhead mappings follow the folded row.
+                    $db->prepare("UPDATE orderahead_map SET generic_name=?, updated_at=? WHERE generic_name=?")
+                       ->execute([$gen, now(), $prev]);
+                    // So does the delivery item list (Add/Remove Delivery Items).
+                    $followNote = orderFormFollowNameNote($prev, $gen);
                 }
             }
-            $msg = "Saved UPC $upc → $gen";
+            $msg = (isNoBarcodeKey($upc) ? "Saved no-barcode item → $gen" : "Saved UPC $upc → $gen")
+                 . (($followNote ?? '') !== '' ? '.' . $followNote : '');
         }
     } elseif ($action === 'upc_recall') {
         // Product recall toggle. Only the flag moves — the mapping itself is
@@ -132,6 +158,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif ($action === 'upc_delete') {
         $db->prepare("DELETE FROM upc_lookup WHERE upc=?")->execute([$_POST['upc'] ?? '']);
         $msg = 'UPC mapping removed.';
+    } elseif ($action === 'upc_add' && ($_POST['no_barcode'] ?? '') === '1') {
+        // No barcode: the item gets its Generic Name under an internal key
+        // (lookup.php NO_BARCODE_PREFIX) instead of a made-up UPC, plus an
+        // inventory row, so + Add Item on Add/Remove Delivery Items offers it
+        // straight away (that list reads inventory rows) and the Inventory
+        // page lists it for counting and Deliverable.
+        $brand = trim((string)($_POST['brand_name']   ?? ''));
+        $gen   = trim(preg_replace('/\s+/u', ' ', (string)($_POST['generic_name'] ?? '')) ?? '');
+        $existing = null;
+        if ($gen !== '') {
+            // Already a name somewhere? Then it is already on the Inventory
+            // page, and a second row would only split nothing. Compared
+            // ignoring case, so "canned tuna" finds "Canned Tuna".
+            $find = $db->prepare(
+                "SELECT generic_name FROM upc_lookup     WHERE generic_name = :n COLLATE NOCASE
+                 UNION SELECT generic_name FROM produce_lookup WHERE generic_name = :n COLLATE NOCASE
+                 UNION SELECT generic_name FROM inventory      WHERE generic_name = :n COLLATE NOCASE
+                 UNION SELECT generic_name FROM scans          WHERE generic_name = :n COLLATE NOCASE
+                 LIMIT 1"
+            );
+            $find->execute([':n' => $gen]);
+            $existing = $find->fetchColumn() ?: null;
+        }
+        if ($gen === '') {
+            $msg = 'A generic name is required.';
+            $msgKind = 'error';
+        } elseif ($existing !== null) {
+            $msg = "\"$existing\" already exists, so it is already on the Inventory page — nothing was added. "
+                 . 'Add it to the order form with + Add Item on Add/Remove Delivery Items.';
+            $msgKind = 'warn';
+        } else {
+            $ins = $db->prepare(
+                "INSERT INTO upc_lookup (upc, brand_name, generic_name, source, created_at)
+                 VALUES (?, ?, ?, 'manual', ?)
+                 ON CONFLICT(upc) DO NOTHING"
+            );
+            for ($try = 0; $try < 5; $try++) {
+                $ins->execute([newNoBarcodeKey(), $brand, $gen, now()]);
+                if ($ins->rowCount() > 0) break;
+            }
+            $db->prepare(
+                "INSERT INTO inventory (generic_name, count, unit, updated_at, deliverable)
+                 VALUES (?, 0, 'each', ?, 0)
+                 ON CONFLICT(generic_name) DO NOTHING"
+            )->execute([$gen, now()]);
+            $msg = "Added \"$gen\" with no barcode. It is on the Inventory page now (count 0). "
+                 . 'Add it to the order form with + Add Item on Add/Remove Delivery Items; '
+                 . 'for the delivery menus, also tick Deliverable on the Inventory page.';
+        }
     } elseif ($action === 'upc_add') {
         // Same normalization as upc_edit: paste a whole deli label here and it
         // is stored as the item key, which is what a scan will look it up by.
@@ -155,7 +230,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ins->execute([$upc, $brand, $gen, now()]);
             forgetUnidentifiedUPC($upc);   // named by hand: no longer a miss
             if ($ins->rowCount() === 0) {
-                $msg = "UPC $upc is already cached — edit it in the table above.";
+                $msg = "UPC $upc is already cached — edit it in the table below.";
                 $msgKind = 'warn';
             } else {
                 $msg = "Added UPC $upc → $gen";
@@ -223,6 +298,57 @@ renderNav('lookup');
     </div>
   <?php endif; ?>
 
+  <?php if (!$isSupervisor): ?>
+  <div class="card">
+    <h2>Add Non-produce Item Manually</h2>
+    <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
+      Use this for UPCs that Open Food Facts can't resolve. The mapping is
+      written to the cache below with source <code>manual</code> and used
+      for all future scans of this code.
+    </p>
+    <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
+      <strong>Store-printed item labels</strong> (starting with <code>2</code>)
+      are stored as the leading six digits only — the prefix plus the store's
+      item code. The last five digits are that one package's price or weight,
+      so they are dropped and one name covers every package. Paste a whole
+      label here and it is shortened for you.
+    </p>
+    <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
+      <strong>No barcode?</strong> Tick <em>No barcode</em> to add an item that
+      has none (loose donations, bulk goods) by its Generic Name alone. It shows
+      as <em>no barcode</em> in the table below, appears on the Inventory page,
+      and can then be added to the order form and delivery menus. The scanning
+      station can still record it by typing its name.
+    </p>
+    <form method="post" class="row" style="margin-bottom:0; align-items:flex-start;">
+      <input type="hidden" name="action" value="upc_add">
+      <div style="flex:1 1 160px;" id="addUpcCol">
+        <div id="addUpcBox">
+          <label for="addUpc">UPC</label>
+          <input type="text" name="upc" id="addUpc" required inputmode="numeric"
+                 autocomplete="off" placeholder="e.g. 012345678905">
+        </div>
+        <label for="noBarcode" id="noBarcodeLabel" style="white-space:nowrap; display:flex; align-items:center; gap:6px; margin:6px 0 0;
+               font-weight:400; text-transform:none; letter-spacing:0; color:#555; cursor:pointer;">
+          <input type="checkbox" name="no_barcode" value="1" id="noBarcode"
+                 onchange="noBarcodeToggle(this)" style="width:auto; margin:0;">No barcode
+        </label>
+      </div>
+      <div style="flex:2 1 240px;" id="addBrandCol">
+        <label>Branded Name <span style="font-weight:400; color:#999;">(optional)</span></label>
+        <input type="text" name="brand_name" autocomplete="off"
+               placeholder="e.g. Bumble Bee Solid White Tuna">
+      </div>
+      <div style="flex:2 1 200px;">
+        <label>Generic Name</label>
+        <input type="text" name="generic_name" required autocomplete="off"
+               placeholder="e.g. Canned Tuna">
+      </div>
+      <div style="flex:0 0 100px;"><label>&nbsp;</label><button class="btn btn-primary btn-block">Add</button></div>
+    </form>
+  </div>
+  <?php endif; ?>
+
   <div class="card">
     <h2>Produce Codes</h2>
     <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
@@ -269,43 +395,6 @@ renderNav('lookup');
       </tbody>
     </table>
   </div>
-
-  <?php if (!$isSupervisor): ?>
-  <div class="card">
-    <h2>Add UPC Manually</h2>
-    <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
-      Use this for UPCs that Open Food Facts can't resolve. The mapping is
-      written to the cache below with source <code>manual</code> and used
-      for all future scans of this code.
-    </p>
-    <p style="color:#777; font-size:.85rem; margin-bottom:12px;">
-      <strong>Store-printed item labels</strong> (starting with <code>2</code>)
-      are stored as the leading six digits only — the prefix plus the store's
-      item code. The last five digits are that one package's price or weight,
-      so they are dropped and one name covers every package. Paste a whole
-      label here and it is shortened for you.
-    </p>
-    <form method="post" class="row" style="margin-bottom:0;">
-      <input type="hidden" name="action" value="upc_add">
-      <div style="flex:1 1 160px;">
-        <label>UPC</label>
-        <input type="text" name="upc" required inputmode="numeric"
-               autocomplete="off" placeholder="e.g. 012345678905">
-      </div>
-      <div style="flex:2 1 240px;">
-        <label>Branded Name <span style="font-weight:400; color:#999;">(optional)</span></label>
-        <input type="text" name="brand_name" autocomplete="off"
-               placeholder="e.g. Bumble Bee Solid White Tuna">
-      </div>
-      <div style="flex:2 1 200px;">
-        <label>Generic Name</label>
-        <input type="text" name="generic_name" required autocomplete="off"
-               placeholder="e.g. Canned Tuna">
-      </div>
-      <div style="flex:0 0 100px;"><label>&nbsp;</label><button class="btn btn-primary btn-block">Add</button></div>
-    </form>
-  </div>
-  <?php endif; ?>
 
   <!-- The row forms below deliberately post with no action: a save, recall, or
        delete reloads to the top of the page, where the banner reporting what
@@ -396,7 +485,12 @@ renderNav('lookup');
             <?php endif; ?>
           </td>
           <td>
+            <?php if (isNoBarcodeKey($u['upc'])): ?>
+              <!-- Added with No barcode: the internal key isn't worth showing. -->
+              <span style="color:#777; font-style:italic;" title="Added without a barcode (internal key <?= htmlspecialchars($u['upc']) ?>)">no barcode</span>
+            <?php else: ?>
             <?= htmlspecialchars($u['upc']) ?>
+            <?php endif; ?>
             <?php if ($isStore): ?>
               <!-- Six digits, not a scannable barcode: the item key every
                    package of this store-printed label resolves through. -->
@@ -424,7 +518,9 @@ renderNav('lookup');
               <input type="hidden" name="action" value="upc_delete">
               <input type="hidden" name="upc" value="<?= htmlspecialchars($u['upc']) ?>">
               <button class="btn btn-secondary" style="padding:4px 10px; font-size:.8rem;"
-                onclick="return confirm('Delete UPC <?= htmlspecialchars($u['upc']) ?>?')">×</button>
+                onclick="return confirm(<?= htmlspecialchars(json_encode(isNoBarcodeKey($u['upc'])
+                    ? 'Delete the no-barcode entry for ' . $u['generic_name'] . '?'
+                    : 'Delete UPC ' . $u['upc'] . '?'), ENT_QUOTES) ?>)">×</button>
             </form>
           </td>
           <?php endif; ?>
@@ -450,6 +546,34 @@ renderNav('lookup');
   .recalled-row td { color: #8B1A1A; }
 </style>
 <script>
+// Add Non-produce Item Manually -> No barcode: the UPC box is neither needed nor sent, and
+// it and the Branded Name field are hidden.
+function noBarcodeToggle(cb) {
+  // The UPC box (and its heading) is hidden and disabled; the column shrinks
+  // to the checkbox, which drops level with the Generic Name box beside it.
+  const upc = document.getElementById('addUpc');
+  const upcCol = document.getElementById('addUpcCol');
+  const cbLabel = document.getElementById('noBarcodeLabel');
+  upc.disabled = cb.checked;
+  upc.required = !cb.checked;
+  if (cb.checked) upc.value = '';
+  document.getElementById('addUpcBox').style.display = cb.checked ? 'none' : '';
+  upcCol.style.flex = cb.checked ? '0 0 auto' : '1 1 160px';
+  // A branded name belongs to a packaged product; a no-barcode item has none,
+  // so the field is hidden (and disabled, so nothing stale is sent).
+  const brandCol = document.getElementById('addBrandCol');
+  const brand = brandCol.querySelector('input');
+  brandCol.style.display = cb.checked ? 'none' : '';
+  brand.disabled = cb.checked;
+  if (cb.checked) brand.value = '';
+  cbLabel.style.marginTop = '6px';
+  if (cb.checked) {
+    const gen = upcCol.parentNode.querySelector('input[name=generic_name]');
+    const top = gen.getBoundingClientRect().top - upcCol.getBoundingClientRect().top
+              + (gen.offsetHeight - cbLabel.offsetHeight) / 2;
+    cbLabel.style.marginTop = Math.max(0, Math.round(top)) + 'px';
+  }
+}
 // Ticking the box is the safe direction — the item stops being handed out —
 // so it just saves. Clearing one puts a recalled product back into circulation,
 // which is not something a stray click in a 500-row table should be able to do

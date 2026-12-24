@@ -79,24 +79,44 @@ if (isset($_POST['action']) && $_POST['action'] === 'login') {
     }
 }
 
-// AJAX password check for the confirm-change modal. admin_password is a
-// one-way hash, so the check must happen server-side — the client can't
-// compare plaintext input against the stored value. Failures feed the same
-// per-IP throttle as the login form; the emailed-code stage doesn't apply
-// here because reaching this endpoint already requires a valid auth cookie
-// (isAuthenticated), which serves as the second factor.
-if (isset($_POST['action']) && $_POST['action'] === 'verify_password') {
+// Add / rename / remove / reorder the order-form categories (the Categories card). These
+// write at once rather than waiting for Save All Changes, and live here rather
+// than in ../api.php so they sit behind this page's auth cookie. Every reply
+// carries the full category list so the page can redraw from it.
+// Administrator only: unlike the rest of this page, a supervisor session is
+// refused here (the card renders read-only for them, too).
+if (isset($_POST['action']) && in_array($_POST['action'], ['add_category', 'rename_category', 'remove_category', 'reorder_categories'], true)) {
     header('Content-Type: application/json');
-    $gate = fpLoginGate($clientIp, false);
-    $ok   = false;
-    if ($gate['mode'] !== 'wait' && isAuthenticated()) {
-        $submitted = (string)($_POST['password'] ?? '');
-        $ok = fpVerifyAdminPassword($submitted, $adminPassword)
-           || foodscanVerifySupervisorPassword($submitted);
-        if ($ok) fpLoginRecordSuccess($clientIp);
-        else     fpLoginRecordFailure($clientIp);
+    if (!isAuthenticated()) {
+        http_response_code(401);
+        echo json_encode(['success' => false, 'error' => 'Your session has expired. Reload the page and log in again.']);
+        exit;
     }
-    echo json_encode(['success' => $ok]);
+    if (foodscanIsSupervisor()) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Changing categories requires the administrator password. Log out and sign in as the administrator.']);
+        exit;
+    }
+    try {
+        $name = (string)($_POST['name'] ?? '');
+        if ($_POST['action'] === 'add_category') {
+            $name = addMenuCategory($db, $name);
+        } elseif ($_POST['action'] === 'rename_category') {
+            $name = renameMenuCategory($db, $name, (string)($_POST['new_name'] ?? ''));
+        } elseif ($_POST['action'] === 'reorder_categories') {
+            $order = json_decode((string)($_POST['order'] ?? ''), true);
+            if (!is_array($order)) throw new InvalidArgumentException('No category order was sent.');
+            reorderMenuCategories($db, $order);
+        } else {
+            removeMenuCategory($db, $name);
+        }
+        echo json_encode(['success' => true, 'name' => $name, 'categories' => menuCategories($db)]);
+    } catch (InvalidArgumentException $e) {
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    } catch (Exception $e) {
+        error_log('OpenPantry: category ' . $_POST['action'] . ' failed — ' . $e->getMessage());
+        echo json_encode(['success' => false, 'error' => 'The database could not be updated. Please try again.']);
+    }
     exit;
 }
 
@@ -114,9 +134,10 @@ if ($authSeed !== null) {
     setAuthCookie($authSeed, $twoMonths);
 }
 
-// Which password holds this session. A supervisor keeps every control on this
-// page, but the Remap Names tool linked at the foot of it opens read-only for
-// them -- see foodscanIsSupervisor() in ../db.php.
+// Which password holds this session. A supervisor may only turn items On or
+// Off and mark them Unavailable (api.php save_config enforces it); the rest of
+// the items table, the Categories card and the Remap Names tool are read-only
+// for them -- see foodscanIsSupervisor() in ../db.php.
 $isSupervisor = foodscanIsSupervisor();
 
 // Show login wall if not authenticated
@@ -256,7 +277,7 @@ if (!isAuthenticated()) {
   .toast { position:fixed; bottom:24px; right:24px; background:#222; color:#fff; padding:12px 20px; border-radius:8px; font-size:.88rem; font-weight:600; transform:translateY(80px); opacity:0; transition:all .3s; pointer-events:none; z-index:999; }
   .toast.show { transform:translateY(0); opacity:1; }
 
-  /* ── Password confirm modal ─────────────── */
+  /* ── Modal (the Add Item dialog) ──────────── */
   .pw-overlay {
     display:none; position:fixed; top:0; right:0; bottom:0; left:0;
     background:rgba(0,0,0,.45); z-index:1000;
@@ -269,13 +290,66 @@ if (!isAuthenticated()) {
   }
   .pw-modal h3 { font-size:1rem; color:var(--brown); margin-bottom:6px; }
   .pw-modal p  { font-size:.82rem; color:#666; margin-bottom:16px; }
-  .pw-modal input[type="password"] {
-    width:100%; border:1px solid var(--border); border-radius:6px;
-    padding:9px 12px; font-size:.95rem; margin-bottom:6px; background:#fafaf5;
-  }
-  .pw-modal input[type="password"]:focus { outline:none; border-color:var(--green); }
   .pw-modal .pw-error { color:#C62828; font-size:.78rem; min-height:18px; margin-bottom:10px; }
   .pw-modal .pw-btns { display:flex; gap:10px; justify-content:flex-end; }
+
+  /* Item Name is view-only (chosen from inventory with + Add Item). */
+  #itemsTable .item-name { font-weight:600; color:#333; }
+  #itemsTable tr.row-added td { background:#F1F8E9; }
+  #itemsTable tr.drag-other { opacity:.4; }
+  #itemsTable .not-in-inv { display:inline-block; margin-left:6px; padding:1px 6px; border-radius:8px;
+                            background:#FFEBEE; color:#C62828; font-size:.72rem; font-weight:600;
+                            white-space:nowrap; cursor:help; }
+
+  /* ── Add Item modal ───────────────────────── */
+  .add-modal { max-width:440px; }
+  .add-modal label { display:block; font-size:.72rem; font-weight:700; text-transform:uppercase;
+                     letter-spacing:.5px; color:var(--brown); margin:12px 0 4px; }
+  .add-modal input[type="text"], .add-modal select {
+    width:100%; border:1px solid var(--border); border-radius:6px;
+    padding:8px 10px; font-size:.9rem; background:#fafaf5; font-family:inherit;
+  }
+  .add-modal select[size] { padding:4px; }
+  .add-modal select[size] option { padding:4px 6px; }
+  .add-modal .add-on { display:flex; align-items:center; gap:8px; margin-top:14px;
+                       font-size:.9rem; font-weight:600; color:#333; text-transform:none; letter-spacing:0; }
+  .add-modal .add-on input { width:16px; height:16px; accent-color:var(--green); }
+  .add-modal .add-empty { font-size:.82rem; color:#777; padding:8px 2px; }
+  .add-modal p a { color:var(--brown); }
+
+  /* ── Categories card ─────────────────────── */
+  /* An item with no category yet (added from Inventory's Deliverable box). */
+  #itemsTable select.cat-missing { border-color:#D9A400; background:#FFF8E1; }
+  .cat-list { list-style:none; }
+  .cat-list li {
+    display:flex; align-items:center; gap:12px;
+    padding:8px 20px; border-bottom:1px solid #F0EBD8; font-size:.88rem;
+  }
+  .cat-list li:hover { background:#FAFAF5; }
+  /* Drag handle + drop feedback for reordering (administrator only). */
+  .cat-list .cat-handle { cursor:grab; color:#bbb; font-size:1rem; line-height:1; user-select:none; padding:0 2px; }
+  .cat-list li[draggable="true"] { cursor:grab; }
+  .cat-list li.cat-dragging { opacity:.4; }
+  .cat-list li.cat-drop-before { box-shadow:inset 0 3px 0 var(--green); }
+  .cat-list li.cat-drop-after  { box-shadow:inset 0 -3px 0 var(--green); }
+  .cat-list .cat-name { font-weight:700; color:var(--brown); flex:1 1 auto; }
+  .cat-list .cat-count { font-size:.78rem; color:#999; }
+  .cat-list .cat-empty { padding:14px 20px; color:#999; font-size:.85rem; }
+  .cat-add { padding:14px 20px; display:flex; gap:10px; flex-wrap:wrap; align-items:center; background:#F5F0E8; border-top:1px solid var(--border); }
+  .cat-add input[type="text"] {
+    flex:0 1 280px; border:1px solid var(--border); border-radius:6px;
+    padding:8px 12px; font-size:.9rem; background:#fff; text-transform:uppercase;
+  }
+  .cat-add input[type="text"]::placeholder { text-transform:none; }
+  .cat-list .cat-rename {
+    flex:1 1 auto; max-width:320px; border:1px solid var(--green); border-radius:6px;
+    padding:6px 10px; font-size:.88rem; font-weight:700; color:var(--brown);
+    background:#fff; text-transform:uppercase;
+  }
+  .cat-list .cat-rename:focus { outline:none; }
+  .btn-outline { background:#fff; color:var(--brown); border:1px solid var(--border); }
+  .btn-outline:hover { background:#EEE8D5; }
+  .cat-add input[type="text"]:focus { outline:none; border-color:var(--green); }
 </style>
 </head>
 <body>
@@ -308,7 +382,10 @@ if (!isAuthenticated()) {
   </div>
 
   <h1>Configure Order Form Items</h1>
-  <p class="subtitle">Add, remove, reorder, or toggle items that appear on the customer order form. Drag rows to reorder. Changes take effect immediately for new orders.</p>
+  <p class="subtitle">Add, remove, reorder, or toggle items that appear on the customer order form. Drag rows to reorder them within their category. Changes take effect immediately for new orders.</p>
+  <?php if ($isSupervisor): ?>
+  <p class="subtitle">🔒 Signed in as supervisor: you can turn items On or Off and tick Unavailable?, then click Save All Changes. Everything else here needs the administrator password (log out and sign in again).</p>
+  <?php endif; ?>
 
   <div class="card">
     <div class="card-header">
@@ -317,7 +394,7 @@ if (!isAuthenticated()) {
              placeholder="🔍 Filter by item name…"
              oninput="filterItems(this.value)">
       <div style="display:flex;gap:10px;margin-left:auto;">
-        <button class="btn btn-green" onclick="addRow()">+ Add Item</button>
+        <?php if (!$isSupervisor): ?><button class="btn btn-green" onclick="addRow()">+ Add Item</button><?php endif; ?>
         <button class="btn btn-brown" onclick="saveItems()">💾 Save All Changes</button>
       </div>
     </div>
@@ -344,7 +421,7 @@ if (!isAuthenticated()) {
     </div>
     <div class="btn-row">
       <div style="display:flex;gap:10px;align-items:center;">
-        <button class="btn btn-green" onclick="addRow()">+ Add Item</button>
+        <?php if (!$isSupervisor): ?><button class="btn btn-green" onclick="addRow()">+ Add Item</button><?php endif; ?>
         <button class="btn btn-brown" onclick="saveItems()">💾 Save All Changes</button>
         <a class="btn btn-brown" href="../deduplicate/deduplicate.php"
            style="display:inline-flex; align-items:center; text-decoration:none;"
@@ -358,21 +435,49 @@ if (!isAuthenticated()) {
       <span style="font-size:.78rem;color:#999;">Changes are saved to the database when you click Save All Changes</span>
     </div>
   </div>
+
+  <div class="card" style="margin-top:20px;">
+    <div class="card-header">
+      <h2>Categories</h2>
+      <span style="font-size:.78rem;color:#777;">The order form lists categories in this order<?= $isSupervisor ? '' : ' — drag ⋮⋮ to reorder' ?>. Changes here save at once.</span>
+    </div>
+    <ul class="cat-list" id="catList"></ul>
+    <div class="cat-add">
+      <?php if ($isSupervisor): ?>
+        <span style="font-size:.82rem;color:#777;">🔒 Read-only: only the administrator can add, rename, reorder or remove categories. Log out and sign in with the administrator password to change them.</span>
+      <?php else: ?>
+        <input type="text" id="newCatName" maxlength="40" placeholder="New category name"
+               onkeydown="if(event.key==='Enter')addCategory()">
+        <button class="btn btn-green" onclick="addCategory()">+ Add Category</button>
+      <?php endif; ?>
+    </div>
+  </div>
 </div>
 
-<!-- ── Password Confirmation Modal ── -->
-<div class="pw-overlay" id="pwOverlay">
-  <div class="pw-modal">
-    <h3 id="pwModalTitle">Confirm Action</h3>
-    <p id="pwModalDesc">Enter the admin password to proceed.</p>
-    <input type="password" id="pwModalInput"
-           autocomplete="new-password"
-           placeholder="Admin password"
-           onkeydown="if(event.key==='Enter')pwModalConfirm()">
-    <div class="pw-error" id="pwModalError"></div>
+<!-- ── Add Item Modal ── -->
+<!-- Item names come only from inventory: the list offers each Generic Name
+     not already on the item list (or covered by a sized item, e.g. "Diapers
+     Small" under Diapers with a Small size). Nothing is saved until Save All
+     Changes. -->
+<div class="pw-overlay" id="addOverlay">
+  <div class="pw-modal add-modal" role="dialog" aria-modal="true" aria-labelledby="addTitle">
+    <h3 id="addTitle">Add Item</h3>
+    <p>Choose a Generic Name from inventory. It is added when you click Save All Changes.
+       <strong>Add any new item not appearing in inventory to <a href="../../lookup_admin/lookup_admin.php" target="_blank" rel="noopener">Lookup Tables</a>
+       manually or by <a href="../../scan/scan.php" target="_blank" rel="noopener">scanning</a> it and then refresh this page.</strong></p>
+    <label for="addFilter">Filter</label>
+    <input type="text" id="addFilter" placeholder="🔍 Type to narrow the list…" autocomplete="off"
+           oninput="addFilterList()" onkeydown="addFilterKey(event)">
+    <label for="addName">Generic Name</label>
+    <select id="addName" size="8" ondblclick="addConfirm()"></select>
+    <div class="add-empty" id="addEmpty" style="display:none;"></div>
+    <label for="addCat">Category <span style="color:#C62828;" title="Required">*</span></label>
+    <select id="addCat" required></select>
+    <label class="add-on"><input type="checkbox" id="addOn"> On (show it on the order form)</label>
+    <div class="pw-error" id="addError" style="margin-top:10px;"></div>
     <div class="pw-btns">
-      <button class="btn btn-outline" onclick="pwModalCancel()">Cancel</button>
-      <button class="btn btn-brown" onclick="pwModalConfirm()">Confirm</button>
+      <button class="btn btn-outline" onclick="addClose()">Cancel</button>
+      <button class="btn btn-green" onclick="addConfirm()">Add Item</button>
     </div>
   </div>
 </div>
@@ -380,72 +485,26 @@ if (!isAuthenticated()) {
 <div class="toast" id="toast"></div>
 
 <script>
-const CATS = ['DAIRY','DRY GOODS','FROZEN ITEMS','SPECIALS','PRODUCE','OTHER ITEMS'];
+// Category names in menu order, from the menu_categories table. Reassigned
+// from the server's reply whenever the Categories card adds or removes one.
+let CATS = <?= json_encode(menuCategories($db), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
+// Supervisor session: the Categories card is read-only (no Remove buttons, no
+// add box). The server refuses their category writes regardless.
+const CATS_READONLY = <?= $isSupervisor ? 'true' : 'false' ?>;
+// Supervisor session: in the items table only On and Unavailable? can change
+// (no Add, Remove, drag or other fields). api.php refuses anything else.
+const ITEMS_LIMITED = <?= $isSupervisor ? 'true' : 'false' ?>;
+// Every Generic Name in inventory: the only names + Add Item offers.
+const INVENTORY_NAMES = <?= json_encode(foodscanInventoryGenericNames(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
 let items = [];
 let savedItems = [];  // the items as last loaded from the server
 let dragSrc = null;
-
-// ── Password modal ──────────────────────────────────────────────────
-// The admin password is stored as a one-way hash, so entered passwords are
-// verified server-side (POST action=verify_password) rather than compared here.
-let pwModalCallback = null;
-let pwModalRevertCallback = null;
-let pwModalChecking = false;
-
-function requirePassword(title, desc, onConfirm, onCancel) {
-  document.getElementById('pwModalTitle').textContent = title;
-  document.getElementById('pwModalDesc').textContent  = desc;
-  document.getElementById('pwModalError').textContent = '';
-  document.getElementById('pwModalInput').value       = '';
-  pwModalCallback       = onConfirm;
-  pwModalRevertCallback = onCancel || null;
-  document.getElementById('pwOverlay').classList.add('open');
-  setTimeout(function() { document.getElementById('pwModalInput').focus(); }, 50);
-}
-
-async function pwModalConfirm() {
-  if (pwModalChecking) return;
-  pwModalChecking = true;
-  var entered = document.getElementById('pwModalInput').value;
-  var ok = false;
-  try {
-    const res  = await fetch('admin.php', {
-      method: 'POST',
-      body: new URLSearchParams({ action: 'verify_password', password: entered })
-    });
-    const data = await res.json();
-    ok = !!data.success;
-  } catch (e) {
-    ok = false;
-  }
-  pwModalChecking = false;
-  if (!ok) {
-    document.getElementById('pwModalError').textContent = '✗ Incorrect password.';
-    document.getElementById('pwModalInput').value = '';
-    document.getElementById('pwModalInput').focus();
-    return;
-  }
-  document.getElementById('pwOverlay').classList.remove('open');
-  document.getElementById('pwModalInput').value = '';
-  if (pwModalCallback) { pwModalCallback(); pwModalCallback = null; }
-}
-
-function pwModalCancel() {
-  document.getElementById('pwOverlay').classList.remove('open');
-  document.getElementById('pwModalInput').value = '';
-  if (pwModalRevertCallback) { pwModalRevertCallback(); pwModalRevertCallback = null; }
-  pwModalCallback = null;
-}
-
-// Close on overlay background click
-document.getElementById('pwOverlay').addEventListener('click', function(e) {
-  if (e.target === this) pwModalCancel();
-});
 
 async function loadItems() {
   const res  = await fetch('../api.php?action=get_config');
   const data = await res.json();
   items = data.items || [];
+  groupItems();
   savedItems = items.map(o => Object.assign({}, o));
   document.getElementById('clientNotes').value = data.client_notes || '';
   renderTable();
@@ -467,12 +526,13 @@ async function saveClientNotes() {
 
 function renderTable() {
   const tbody = document.getElementById('itemsTbody');
+  const LOCK = ITEMS_LIMITED ? ' disabled' : '';   // fields a supervisor can't change
   tbody.innerHTML = items.map((item, i) => `
-    <tr id="row_${i}" draggable="true"
-        data-item-name="${escHtml((item.item_name||'').toLowerCase())}"
+    <tr id="row_${i}" draggable="${ITEMS_LIMITED ? 'false' : 'true'}"
+        data-item-name="${escHtml((item.item_name||'').toLowerCase())}"${item.isNew ? ' data-new="1"' : ''}
         ondragstart="dragStart(event,${i})" ondragover="dragOver(event,${i})"
         ondrop="dragDrop(event,${i})" ondragend="dragEnd(event)">
-      <td><span class="drag-handle" title="Drag to reorder">⠿</span></td>
+      <td>${ITEMS_LIMITED ? '' : '<span class="drag-handle" title="Drag to reorder within its category">⠿</span>'}</td>
       <td>
         <span class="toggle-active" onclick="toggleActive(${i})" title="Toggle active">
           ${item.active=='1'||item.active===1 ? '✅' : '⬜'}
@@ -485,26 +545,24 @@ function renderTable() {
                style="accent-color:#C62828;width:16px;height:16px;">
       </td>
       <td>
-        <select data-row="${i}" data-field="category"
+        <select data-row="${i}" data-field="category"${LOCK}${String(item.category||'').trim() ? '' : ' class="cat-missing" title="No category yet: choose one before turning this item On or offering it for delivery"'}
                 onchange="setField(this, ${i}, 'category')">
-          ${CATS.map(c => `<option value="${c}" ${c===item.category?'selected':''}>${c}</option>`).join('')}
+          ${categoryOptions(item.category)}
         </select>
       </td>
-      <td><input type="text" value="${escHtml(item.item_name)}"
-                 onchange="setField(this, ${i}, 'item_name')"
-                 placeholder="Item name"></td>
+      <td><span class="item-name" title="Item names come from inventory Generic Names and can't be edited here">${escHtml(item.item_name)}</span>${inInventory(item) ? '' : '<span class="not-in-inv" title="No inventory Generic Name matches this item, so the delivery menus can\'t offer it. Renames and merges made on the Lookup Tables or Deduplicate pages update this list automatically; an item left over from before can be removed here and added again with + Add Item.">Not in inventory</span>'}</td>
       <td style="text-align:center;">
-        <input type="checkbox" ${item.has_detail==1?'checked':''}
+        <input type="checkbox" ${item.has_detail==1?'checked':''}${LOCK}
                onchange="setCheckbox(this, ${i}, 'has_detail')">
       </td>
       <td>
-        ${item.has_detail==1 ? `<input type="text" value="${escHtml(item.detail_label||'Size')}" onchange="setField(this, ${i}, 'detail_label')" placeholder="Label">` : '<span style="color:#ccc">—</span>'}
+        ${item.has_detail==1 ? `<input type="text" value="${escHtml(item.detail_label||'Size')}"${LOCK} onchange="setField(this, ${i}, 'detail_label')" placeholder="Label">` : '<span style="color:#ccc">—</span>'}
       </td>
       <td>
-        ${item.has_detail==1 ? `<input type="text" value="${escHtml(item.size_options||'')}" onchange="setField(this, ${i}, 'size_options')" placeholder="e.g. Small,Medium,Large" title="Comma-separated list of size options">` : '<span style="color:#ccc">—</span>'}
+        ${item.has_detail==1 ? `<input type="text" value="${escHtml(item.size_options||'')}"${LOCK} onchange="setField(this, ${i}, 'size_options')" placeholder="e.g. Small,Medium,Large" title="Comma-separated list of size options">` : '<span style="color:#ccc">—</span>'}
       </td>
       <td>
-        <input type="number" value="${parseFloat(item.family_factor||1).toFixed(2)}"
+        <input type="number" value="${parseFloat(item.family_factor||1).toFixed(2)}"${LOCK}
                min="0.01" step="0.01"
                title="Multiply family size (max 5) by this factor then round up to get item quantity"
                onchange="setField(this, ${i}, 'family_factor')"
@@ -512,18 +570,18 @@ function renderTable() {
       </td>
       <td style="text-align:center;">
         <input type="checkbox" title="Use only Adults count in calculation"
-               ${item.use_adults==1?'checked':''}
+               ${item.use_adults==1?'checked':''}${LOCK}
                onchange="setCheckbox(this, ${i}, 'use_adults')"
                style="accent-color:#6B4C11;width:16px;height:16px;">
       </td>
       <td style="text-align:center;">
         <input type="checkbox" title="Use only Children count in calculation"
-               ${item.use_children==1?'checked':''}
+               ${item.use_children==1?'checked':''}${LOCK}
                onchange="setCheckbox(this, ${i}, 'use_children')"
                style="accent-color:#4A90D9;width:16px;height:16px;">
       </td>
       <td>
-        <button class="btn btn-red" style="padding:5px 10px;" onclick="removeRow(${i})">✕</button>
+        ${ITEMS_LIMITED ? '' : `<button class="btn btn-red" style="padding:5px 10px;" onclick="removeRow(${i})">✕</button>`}
       </td>
     </tr>
   `).join('');
@@ -531,12 +589,273 @@ function renderTable() {
   // Re-apply active search filter after render (only if user has typed something)
   var searchEl = document.getElementById('itemSearch');
   if (searchEl && searchEl.value.trim()) filterItems(searchEl.value);
+
+  // Item counts on the Categories card follow the table, unsaved edits included.
+  renderCategories();
 }
 
+// The Category dropdown for one row. A name the categories table no longer
+// holds is still offered for the row that uses it, so the select never shows a
+// different category than the one the item will be saved with.
+function categoryOptions(current) {
+  const list = CATS.slice();
+  if (current && !list.some(c => sameCat(c, current))) list.push(current);
+  let html = current ? '' : '<option value="" selected disabled>Choose…</option>';
+  html += list.map(c =>
+    `<option value="${escHtml(c)}" ${sameCat(c, current)?'selected':''}>${escHtml(c)}</option>`
+  ).join('');
+  return html;
+}
+
+// Category names compare case-insensitively, as the database does.
+function sameCat(a, b) {
+  return String(a||'').toUpperCase() === String(b||'').toUpperCase();
+}
+
+// The table lists items grouped by category in the Categories card order --
+// the order the order form shows them in -- and, inside a category, in the
+// order they were dragged into (Save All Changes stores it as sort_order).
+// Items with no category yet come first, since they need one; a category the
+// card no longer lists comes last. The server returns items sorted by category
+// name, so this runs on every load.
+function catRank(c) {
+  if (!String(c||'').trim()) return -1;
+  const k = CATS.findIndex(x => sameCat(x, c));
+  return k === -1 ? CATS.length : k;
+}
+
+// Re-sort items into their groups, keeping the current order inside each
+// group. `moved`, when given, goes to the end of its group (an item whose
+// category was just changed, or one just added).
+function groupItems(moved) {
+  const pos = new Map(items.map((o, k) => [o, o === moved ? Infinity : k]));
+  items.sort((a, b) => {
+    const ra = catRank(a.category), rb = catRank(b.category);
+    if (ra !== rb) return ra - rb;
+    if (ra === CATS.length && !sameCat(a.category, b.category)) {
+      return String(a.category).toUpperCase() < String(b.category).toUpperCase() ? -1 : 1;
+    }
+    return pos.get(a) - pos.get(b);
+  });
+}
+
+function itemsInCategory(name) {
+  return items.filter(o => sameCat(o.category, name)).length;
+}
+
+// ── Categories card ─────────────────────────────────────────────────
+function renderCategories() {
+  const ul = document.getElementById('catList');
+  if (!CATS.length) {
+    ul.innerHTML = '<li class="cat-empty">No categories yet.'
+      + (CATS_READONLY ? '' : ' Add one below before adding items.') + '</li>';
+    return;
+  }
+  ul.innerHTML = CATS.map((c, i) => {
+    const n = itemsInCategory(c);
+    const count = `<span class="cat-count">${n} item${n===1?'':'s'}</span>`;
+    if (i === renamingCat) {
+      return `<li>
+        <input type="text" class="cat-rename" id="catRenameInput" maxlength="40"
+               value="${escHtml(c)}" aria-label="New name for ${escHtml(c)}"
+               onkeydown="if(event.key==='Enter')renameCategory(${i});else if(event.key==='Escape')cancelRename();">
+        ${count}
+        <button class="btn btn-brown" style="padding:5px 12px;" onclick="renameCategory(${i})">Save</button>
+        <button class="btn btn-outline" style="padding:5px 12px;" onclick="cancelRename()">Cancel</button>
+      </li>`;
+    }
+    const drag = !CATS_READONLY && renamingCat < 0;
+    return `<li${drag ? ` draggable="true" data-cat-index="${i}"` : ''}>
+      ${drag ? '<span class="cat-handle" title="Drag to reorder" aria-hidden="true">⋮⋮</span>' : ''}
+      <span class="cat-name">${escHtml(c)}</span>
+      ${count}
+      ${CATS_READONLY ? '' : `
+        <button class="btn btn-outline" style="padding:5px 12px;" onclick="startRename(${i})">Rename</button>
+        <button class="btn btn-red" style="padding:5px 12px;" onclick="removeCategory(${i})">Remove</button>`}
+    </li>`;
+  }).join('');
+}
+
+// ── Reorder (drag and drop) ─────────────────────────────────────────
+// Drop a row above or below another (whichever half of the row the pointer
+// is over). The new order saves at once — no password, like dragging item
+// rows — and the item table's category dropdowns follow it. If the save
+// fails the list snaps back to the server's order.
+let catDragFrom = null;
+
+(function wireCategoryDrag() {
+  const ul = document.getElementById('catList');
+  if (!ul || CATS_READONLY) return;
+  const rowOf = e => e.target.closest && e.target.closest('li[data-cat-index]');
+  const clearMarks = () => ul.querySelectorAll('.cat-drop-before,.cat-drop-after')
+    .forEach(li => li.classList.remove('cat-drop-before', 'cat-drop-after'));
+  const below = (e, li) => { const r = li.getBoundingClientRect(); return e.clientY > r.top + r.height / 2; };
+
+  ul.addEventListener('dragstart', e => {
+    const li = rowOf(e);
+    if (!li) return;
+    catDragFrom = +li.dataset.catIndex;
+    li.classList.add('cat-dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    try { e.dataTransfer.setData('text/plain', CATS[catDragFrom]); } catch (_) {}
+  });
+  ul.addEventListener('dragover', e => {
+    const li = rowOf(e);
+    if (catDragFrom === null || !li) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    clearMarks();
+    li.classList.add(below(e, li) ? 'cat-drop-after' : 'cat-drop-before');
+  });
+  ul.addEventListener('dragleave', e => { if (!ul.contains(e.relatedTarget)) clearMarks(); });
+  ul.addEventListener('drop', e => {
+    const li = rowOf(e);
+    if (catDragFrom === null || !li) return;
+    e.preventDefault();
+    let to = +li.dataset.catIndex + (below(e, li) ? 1 : 0);
+    const from = catDragFrom;
+    catDragFrom = null;
+    clearMarks();
+    if (to > from) to--;               // the row leaves its old slot first
+    if (to === from) { renderCategories(); return; }
+    const before = CATS.slice();
+    const moved = CATS.splice(from, 1)[0];
+    CATS.splice(to, 0, moved);
+    groupItems();                      // the table follows the new category order
+    renderTable();                     // redraw the card and the dropdowns now
+    postCategory('reorder_categories', '', { order: JSON.stringify(CATS) })
+      .then(() => showToast('✅ Category order saved.'))
+      .catch(err => {
+        CATS = before;
+        groupItems();
+        renderTable();
+        showToast('⚠ ' + err.message);
+      });
+  });
+  ul.addEventListener('dragend', () => {
+    catDragFrom = null;
+    clearMarks();
+    ul.querySelectorAll('.cat-dragging').forEach(li => li.classList.remove('cat-dragging'));
+  });
+})();
+
+// ── Rename ──────────────────────────────────────────────────────────
+// Rename turns the row's name into a text box; Save (or Enter) writes at once
+// (administrator only: the server refuses a supervisor session). The items in the category and
+// past orders filed under it take the new name on the server; the table here
+// is relabelled in place so unsaved item edits survive.
+let renamingCat = -1;  // index into CATS of the row being renamed, or -1
+
+function startRename(i) {
+  renamingCat = i;
+  renderCategories();
+  const inp = document.getElementById('catRenameInput');
+  if (inp) { inp.focus(); inp.select(); }
+}
+
+function cancelRename() {
+  renamingCat = -1;
+  renderCategories();
+}
+
+function renameCategory(i) {
+  const oldName = CATS[i];
+  const inp = document.getElementById('catRenameInput');
+  if (oldName === undefined || !inp) return;
+  const newName = inp.value.trim().replace(/\s+/g, ' ');
+  if (!newName) { inp.focus(); return; }
+  if (newName.toUpperCase() === oldName) { cancelRename(); return; }
+  const clash = CATS.find(c => sameCat(c, newName) && !sameCat(c, oldName));
+  if (clash) {
+    showToast('⚠ There is already a category named ' + clash + '.');
+    inp.select();
+    return;
+  }
+  (async function() {
+    try {
+      const data = await postCategory('rename_category', oldName, { new_name: newName }, function(stored) {
+        // Relabel the table (and the saved baseline, so the rename doesn't
+        // count as an unsaved item edit) before it is redrawn.
+        const relabel = o => { if (sameCat(o.category, oldName)) o.category = stored; };
+        items.forEach(relabel);
+        savedItems.forEach(relabel);
+        renamingCat = -1;
+      });
+      showToast('✅ Category ' + oldName + ' renamed to ' + data.name + '.');
+    } catch (e) {
+      showToast('⚠ ' + e.message);
+    }
+  })();
+}
+
+// beforeRedraw(name), when given, runs with the server's stored name after a
+// successful write and before the table and card are redrawn.
+async function postCategory(action, name, extra, beforeRedraw) {
+  const res  = await fetch('admin.php', {
+    method: 'POST',
+    body: new URLSearchParams(Object.assign({ action: action, name: name }, extra || {}))
+  });
+  const data = await res.json();
+  if (!data.success) throw new Error(data.error || 'Request failed');
+  CATS = data.categories || [];
+  // Any open rename box points at a row index the new list may have moved.
+  renamingCat = -1;
+  if (beforeRedraw) beforeRedraw(data.name);
+  // Redraw from the in-page items so unsaved item edits survive.
+  groupItems();
+  renderTable();
+  return data;
+}
+
+async function addCategory() {
+  const input = document.getElementById('newCatName');
+  const name  = input.value.trim().replace(/\s+/g, ' ');
+  if (!name) { input.focus(); return; }
+  if (CATS.some(c => sameCat(c, name))) {
+    showToast('⚠ There is already a category named ' + name.toUpperCase() + '.');
+    input.select();
+    return;
+  }
+  try {
+    const data = await postCategory('add_category', name);
+    input.value = '';
+    showToast('✅ Category ' + data.name + ' added.');
+  } catch (e) {
+    showToast('⚠ ' + e.message);
+  }
+  input.focus();
+}
+
+// A category in use can't go: its items would point at a name the dropdown no
+// longer offers. The server checks the saved items again, so a category whose
+// items were moved here but not yet saved is refused there with its own message.
+function removeCategory(i) {
+  const name = CATS[i];
+  if (name === undefined) return;
+  const n = itemsInCategory(name);
+  if (n > 0) {
+    alert(n + (n===1 ? ' item in the table still uses ' : ' items in the table still use ') + name + '. '
+        + 'Move ' + (n===1?'it':'them') + ' to another category or remove '
+        + (n===1?'it':'them') + ', click Save All Changes, then remove the category.');
+    return;
+  }
+  if (!confirm('Remove the category ' + name + '? It is removed at once.')) return;
+  (async function() {
+    try {
+      await postCategory('remove_category', name);
+      showToast('✅ Category ' + name + ' removed.');
+    } catch (e) {
+      showToast('⚠ ' + e.message);
+    }
+  })();
+}
+
+// A row added with + Add Item stays visible whatever the filter says until
+// Save All Changes, so the new row can be seen and set up.
 function filterItems(term) {
   var q = term.trim().toLowerCase();
   document.querySelectorAll('#itemsTbody tr').forEach(function(row) {
-    if (!q) {
+    if (!q || row.hasAttribute('data-new')) {
       row.style.display = '';
     } else {
       var name = row.getAttribute('data-item-name') || '';
@@ -545,22 +864,120 @@ function filterItems(term) {
   });
 }
 
+// ── + Add Item ───────────────────────────────────────────────────────
 // Edits, additions and removals only change the table in the page. Nothing
-// reaches the database until Save All Changes, which is where the password is
-// asked for, once, covering everything pending (see saveItems).
-function addRow() {
-  items.push({ category:'DAIRY', item_name:'', has_detail:0, detail_label:'', size_options:'', family_factor:0.10, active:1, unavailable:0, use_adults:0, use_children:0, sort_order:items.length, isNew:true });
-  renderTable();
-  // Focus the new row name input
-  setTimeout(() => {
-    const rows = document.querySelectorAll('#itemsTbody tr');
-    const last = rows[rows.length-1];
-    if (last) { const inp = last.querySelector('input[type="text"]'); if (inp) inp.focus(); }
-  }, 50);
+// reaches the database until Save All Changes (see saveItems).
+
+// Names compare ignoring capitals and spacing, as the server does.
+function normName(n) { return String(n || '').trim().replace(/\s+/g, ' ').toLowerCase(); }
+
+// True when an inventory Generic Name matches the item (or, for a sized item,
+// any "Name Size" of it). A row that fails is flagged "Not in inventory": the
+// delivery menus can't offer it. Rows added from inventory pass by definition.
+var inventoryKeys = null;   // var, built on first use: renderTable() can run before this line
+function inInventory(o) {
+  if (!inventoryKeys) inventoryKeys = new Set(INVENTORY_NAMES.map(normName));
+  if (o.isNew || !inventoryKeys.size) return true;
+  const base = normName(o.item_name);
+  if (inventoryKeys.has(base)) return true;
+  return String(o.size_options || '').split(',').map(s => s.trim()).filter(Boolean)
+    .some(sz => inventoryKeys.has(normName(base + ' ' + sz)));
 }
+
+// Inventory Generic Names not yet on the item list (unsaved rows included).
+// A sized item covers "Name Size" too: Diapers with sizes Small,Large covers
+// "Diapers Small" and "Diapers Large".
+function availableInventoryNames() {
+  const taken = new Set();
+  items.forEach(o => {
+    const base = normName(o.item_name);
+    taken.add(base);
+    String(o.size_options || '').split(',').map(s => s.trim()).filter(Boolean)
+      .forEach(sz => taken.add(normName(base + ' ' + sz)));
+  });
+  return INVENTORY_NAMES.filter(n => !taken.has(normName(n)));
+}
+
+function addRow() {
+  const avail = availableInventoryNames();
+  document.getElementById('addFilter').value = '';
+  document.getElementById('addOn').checked = false;
+  document.getElementById('addError').textContent = '';
+  document.getElementById('addCat').innerHTML =
+    '<option value="" selected disabled>Choose…</option>' +
+    CATS.map(c => `<option value="${escHtml(c)}">${escHtml(c)}</option>`).join('');
+  addFilterList();
+  document.getElementById('addOverlay').classList.add('open');
+  setTimeout(() => document.getElementById('addFilter').focus(), 50);
+}
+
+// Rebuild the name list from the filter, selecting the first match.
+function addFilterList() {
+  const q = normName(document.getElementById('addFilter').value);
+  const avail = availableInventoryNames();
+  const shown = avail.filter(n => !q || normName(n).includes(q));
+  const sel = document.getElementById('addName');
+  sel.innerHTML = shown.map(n => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('');
+  if (shown.length) sel.selectedIndex = 0;
+  const empty = document.getElementById('addEmpty');
+  sel.style.display = shown.length ? '' : 'none';
+  empty.style.display = shown.length ? 'none' : '';
+  empty.textContent = !INVENTORY_NAMES.length ? 'No Generic Names were found in inventory.'
+    : !avail.length ? 'Every Generic Name in inventory is already on the item list.'
+    : 'No Generic Name matches "' + document.getElementById('addFilter').value.trim() + '".';
+}
+
+// Arrow keys in the filter move through the list; Enter adds.
+function addFilterKey(e) {
+  const sel = document.getElementById('addName');
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const n = sel.options.length;
+    if (!n) return;
+    sel.selectedIndex = Math.max(0, Math.min(n - 1, sel.selectedIndex + (e.key === 'ArrowDown' ? 1 : -1)));
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    addConfirm();
+  } else if (e.key === 'Escape') {
+    addClose();
+  }
+}
+
+function addClose() { document.getElementById('addOverlay').classList.remove('open'); }
+
+function addConfirm() {
+  const sel  = document.getElementById('addName');
+  const name = sel.value;
+  const cat  = document.getElementById('addCat').value;
+  const on   = document.getElementById('addOn').checked;
+  const err  = document.getElementById('addError');
+  if (!name) { err.textContent = 'Choose a Generic Name from the list.'; return; }
+  if (!cat) { err.textContent = 'Choose a category for ' + name + '.'; document.getElementById('addCat').focus(); return; }
+  const added = { category:cat, item_name:name, has_detail:0, detail_label:'', size_options:'', family_factor:0.10,
+                  active:on ? 1 : 0, unavailable:0, use_adults:0, use_children:0, sort_order:items.length, isNew:true };
+  items.push(added);
+  groupItems(added);                   // at the end of its category's group
+  addClose();
+  renderTable();
+  const last = document.getElementById('row_' + items.indexOf(added));
+  if (last) { last.classList.add('row-added'); last.scrollIntoView({ block:'center' }); }
+  showToast('➕ ' + name + ' added. Click Save All Changes to keep it.');
+}
+
+document.getElementById('addOverlay').addEventListener('click', function(e) {
+  if (e.target === this) addClose();
+});
 
 function setField(el, i, field) {
   items[i][field] = field === 'family_factor' ? (parseFloat(el.value) || 1) : el.value;
+  if (field === 'category') {
+    // The row moves to the end of its new category's group.
+    const item = items[i];
+    groupItems(item);
+    renderTable();
+    const row = document.getElementById('row_' + items.indexOf(item));
+    if (row) row.scrollIntoView({ block:'nearest' });
+  }
 }
 
 function setCheckbox(el, i, field) {
@@ -570,7 +987,7 @@ function setCheckbox(el, i, field) {
 }
 
 // A ✕ sits on every row and takes the row out of view at once, so a stray
-// click gets a plain confirmation. The password still waits for Save.
+// click gets a plain confirmation.
 function removeRow(i) {
   if (!confirm('Remove "' + (items[i].item_name || 'this item') + '"? It is deleted when you click Save All Changes.')) return;
   items.splice(i, 1);
@@ -583,44 +1000,35 @@ function toggleActive(i) {
 }
 
 // Drag-to-reorder
-function dragStart(e, i) { dragSrc=i; e.currentTarget.classList.add('row-dragging'); }
+// Drag-to-reorder moves an item within its own category only: the table is
+// grouped by category (see groupItems), so a row dropped among another
+// category's rows would jump back on the next load. While dragging, the other
+// categories' rows are dimmed; to move an item to one, change its Category.
+function dragStart(e, i) {
+  dragSrc = i;
+  e.currentTarget.classList.add('row-dragging');
+  document.querySelectorAll('#itemsTbody tr').forEach((tr, k) => {
+    if (items[k] && !sameCat(items[k].category, items[i].category)) tr.classList.add('drag-other');
+  });
+}
 function dragOver(e, i)  { e.preventDefault(); }
 function dragDrop(e, i)  {
   e.preventDefault();
   if (dragSrc === null || dragSrc === i) return;
+  if (!sameCat(items[dragSrc].category, items[i].category)) {
+    const cat = String(items[dragSrc].category||'').trim();
+    showToast('⚠ Drag ' + items[dragSrc].item_name + ' within ' + (cat || 'the items with no category')
+              + '. To move it to another category, change its Category.');
+    return;
+  }
   const moved = items.splice(dragSrc, 1)[0];
   items.splice(i, 0, moved);
   renderTable();
 }
-function dragEnd(e) { e.currentTarget.classList.remove('row-dragging'); dragSrc = null; }
-
-// The fields that have always needed the admin password to change. The On and
-// Unavailable toggles and drag reordering never did, so a save carrying only
-// those goes straight through without asking.
-const GUARDED_FIELDS = ['category','item_name','has_detail','detail_label','size_options','family_factor','use_adults','use_children'];
-
-function sameValue(field, a, b) {
-  if (field === 'family_factor') return parseFloat(a) === parseFloat(b);
-  if (field === 'has_detail' || field === 'use_adults' || field === 'use_children') return Number(a||0) === Number(b||0);
-  return String(a == null ? '' : a) === String(b == null ? '' : b);
-}
-
-// What Save All Changes would write that needs the password, measured against
-// the items as the server last returned them. Changing a field and changing it
-// back counts as no change.
-function guardedChanges() {
-  const before = {};
-  savedItems.forEach(o => { before[o.id] = o; });
-  const kept = {};
-  let added = 0, edited = 0;
-  items.forEach(o => {
-    const old = o.id != null ? before[o.id] : undefined;
-    if (!old) { added++; return; }
-    kept[o.id] = true;
-    if (GUARDED_FIELDS.some(f => !sameValue(f, o[f], old[f]))) edited++;
-  });
-  const removed = savedItems.filter(o => !kept[o.id]).length;
-  return { added, edited, removed };
+function dragEnd(e) {
+  e.currentTarget.classList.remove('row-dragging');
+  document.querySelectorAll('#itemsTbody tr.drag-other').forEach(tr => tr.classList.remove('drag-other'));
+  dragSrc = null;
 }
 
 function saveItems() {
@@ -630,21 +1038,21 @@ function saveItems() {
       alert('Item name cannot be empty (row '+(i+1)+')');
       return;
     }
+    // An item with On unticked may wait without a category: items ticked
+    // Deliverable on the Inventory page arrive that way. One the order form
+    // shows needs a category to be listed under.
+    const on = items[i].active == 1 || items[i].active === true;
+    if (on && !String(items[i].category||'').trim()) {
+      alert(ITEMS_LIMITED
+        ? '"' + items[i].item_name + '" (row '+(i+1)+') has no category yet, so it can\'t be turned On. The administrator needs to choose one first.'
+        : 'Choose a category for "' + items[i].item_name + '" (row '+(i+1)+') before turning it On.');
+      return;
+    }
   }
-  const c = guardedChanges();
-  const n = (k, word) => k + ' item' + (k === 1 ? '' : 's') + ' ' + word;
-  const parts = [];
-  if (c.edited)  parts.push(n(c.edited, 'edited'));
-  if (c.added)   parts.push(n(c.added, 'added'));
-  if (c.removed) parts.push(n(c.removed, 'removed'));
-  if (!parts.length) { writeItems(); return; }
-  // Cancel just closes the modal: the edits stay in the table, unsaved, so
-  // Save can be tried again.
-  requirePassword(
-    'Save Changes',
-    'Enter the admin password to save ' + parts.join(', ') + '.',
-    writeItems
-  );
+  // No password here: only a signed-in session reaches this page, and the
+  // server (api.php save_config) checks what that session may change -- the
+  // administrator anything, a supervisor only On and Unavailable.
+  writeItems();
 }
 
 async function writeItems() {
@@ -652,7 +1060,10 @@ async function writeItems() {
     const res  = await fetch('../api.php?action=save_config', {
       method: 'POST',
       headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ items })
+      // known_ids: the items this page loaded. The server deletes only those
+      // that are gone from the table, so an item added since (by ticking
+      // Deliverable on the Inventory page) isn't wiped by this save.
+      body: JSON.stringify({ items, known_ids: savedItems.map(o => o.id) })
     });
     const data = await res.json();
     if (!data.success) throw new Error(data.error);

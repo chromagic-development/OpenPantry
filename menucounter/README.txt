@@ -113,14 +113,48 @@ it uses SQLite, which stores all data in a single local file (picklist.db).
 
   ADMIN.PHP — Item Configuration (Password Protected)
   -----------------------------------------------------
-  - Add, remove, reorder (drag-and-drop), and toggle items on/off
+  - Add, remove, reorder (drag-and-drop), and toggle items on/off. The table
+    lists items grouped in the Categories order (as the order form does);
+    a drag moves an item within its own category only. To move it to
+    another category, change its Category (it goes to the end of that group)
   - Columns per item: Active, Category, Item Name, Has Size?, Size Label,
     Sizes (comma-separated options), Family Factor, Unavailable?, Remove
-  - Category and Item Name changes require password re-entry for approval
-  - New items can be added without password re-approval
+  - Item names are view-only. + Add Item opens a window listing each
+    Generic Name in FoodScan's inventory not already on the list (a sized
+    item covers its "Name Size" spellings), with a filter, a required
+    Category and On (unticked by default). Save All Changes refuses any new
+    name that isn't an inventory Generic Name and keeps each existing
+    item's stored name.
+  - Names follow FoodScan: renaming a Generic Name on Lookup Tables, or
+    merging or deleting one on Deduplicate, renames, merges or removes the
+    matching item here too (or renames/removes the size of a sized item),
+    keeping category, On, sizes and factors; past orders follow the item.
+    When two items become one, the one with a category is kept. An item
+    no inventory name matches is flagged "Not in inventory" (the delivery
+    menus can't offer it).
+  - Save All Changes asks for no password: only a signed-in session reaches
+    the page, and api.php save_config checks the session's role. The
+    administrator may change anything. A supervisor may only turn items On
+    or Off and tick Unavailable (the other fields, + Add Item, Remove and
+    drag reordering are locked for them, and the server refuses the rest)
+  - Ticking Deliverable for an item on FoodScan's Inventory page adds it
+    here with On unticked and no category (highlighted, sorted first), unless
+    an item of that name, or a size of a sized item, is already listed. An
+    item may be saved without a category only while it is Off; the delivery
+    menu skips items with no category.
+  - Save All Changes refuses to add an item under a name already on
+    the list (case and spacing ignored), and only deletes items this page
+    loaded, so items added from Inventory meanwhile are kept.
   - Family Factor: multiplied by family size (capped at 5) then rounded up
     to determine how many units of that item appear in the pick queue.
     Example: Factor 0.5 → family of 3 gets ceil(3 × 0.5) = 2 units
+  - Categories section (below Active Items): add a category by name,
+    rename one (its items move with it and past orders are relabelled), or
+    remove one with its Remove button (refused while any item still uses
+    it), or drag a row by its ⋮⋮ handle to reorder. Saves at once.
+    Administrator only: a supervisor login sees the list read-only. The
+    order form and the Orders page list categories in this order; new ones
+    go last. The delivery menu keeps its own order (set on delivery/).
   - System Configuration section: set allowed IP address and admin password
   - Admin login persists for 2 months via cookie; logout clears it
   - Reports link navigates to reports/orders_listing.php
@@ -150,6 +184,12 @@ it uses SQLite, which stores all data in a single local file (picklist.db).
   config_items      Items configured in admin
     id, category, item_name, has_detail, detail_label, active, sort_order,
     unavailable, size_options, family_factor
+
+  menu_categories   Order-form categories, in menu order (admin Categories)
+    id, name (unique, case-insensitive), sort_order,
+    delivery_sort_order (the delivery menu's own order, set by the
+    administrator's drag-and-drop on delivery/index.php; NULL = follow
+    sort_order)
 
   settings          Key-value system settings
     key, value

@@ -310,7 +310,8 @@ function op_report_rows(PDO $db, array $opts = []): array {
     };
 
     // Per-item lead times. An item with an enabled reorder alert orders over
-    // that alert's lead time — the supplier window the operator set for it —
+    // that alert's lead time — the days of demand the operator set its orders
+    // to cover (supplier delivery time, or order interval + delivery days) —
     // whether or not the alert is currently firing, so its par doesn't jump
     // the moment the alert trips. Everything else uses the report's Lead Time.
     // Switching an alert off hands the item back to the report's Lead Time.
@@ -332,7 +333,6 @@ function op_report_rows(PDO $db, array $opts = []): array {
     foreach ($hist as $name => $days) {
         $ltFromAlert = isset($alertLT[$name]);
         $itemLT      = $ltFromAlert ? $alertLT[$name] : $leadTime;
-        $openInLT    = $openInLTFor($itemLT);
         // Trailing window, 0-filled. An unscanned day is left out of the sample
         // entirely so the denominator shrinks with it — a 6-of-7 average rather
         // than a 7-day one diluted by a zero we never actually observed.
@@ -356,54 +356,91 @@ function op_report_rows(PDO $db, array $opts = []): array {
         }
         $n = count($vals);
         if ($n > 0) {
-            $adv = array_sum($vals) / $n;
+            $advTrail = array_sum($vals) / $n;
         } else {
             // Every day in the window was unscanned — no demand signal at all,
             // so don't invent one (and don't divide by zero).
-            $adv = 0.0;
+            $advTrail = 0.0;
         }
 
-        // Sigma over open days only, then re-expressed as the per-calendar-day
-        // figure that reproduces the same buffer under the report's documented
-        // Safety = Z·σ·√LT identity, so the ADV and σ columns stay in the same
-        // units and order_report.php's header maths still reads true:
-        //     Z·σ_open·√openInLT  ==  Z·(σ_open·√(openInLT/LT))·√LT
+        // Open-day spread, independent of the lead time; the model closure
+        // below rescales it to whichever lead time it is asked about.
         $nOpen = count($openVals);
-        if ($nOpen > 0 && $openInLT > 0) {
+        $sigmaOpen = 0.0;
+        if ($nOpen > 0) {
             $advOpen = array_sum($openVals) / $nOpen;
             $varOpen = 0.0;
             foreach ($openVals as $v) $varOpen += ($v - $advOpen) * ($v - $advOpen);
             $sigmaOpen = sqrt($varOpen / $nOpen);
-            $sigma = $sigmaOpen * sqrt($openInLT / $itemLT);
-        } else {
-            $sigma = 0.0;
         }
 
-        $fc = null;
-        try {
-            $fc = op_forecast_item_cached($db, $name, $days, $today, $itemLT, $z,
-                                          $ignoreEvents, $unscanned);
-        } catch (\Throwable $e) {
+        // The item's demand model over a given lead time. A closure because an
+        // item with a reorder alert is run twice: once over the alert's lead
+        // time (the row's own figures) and once over the report's Lead Time box
+        // (the reminder's second amount). The second run is a forecast-cache
+        // hit — only the cheap projection repeats.
+        $model = function (int $lt) use ($db, $name, $days, $today, $z, $ignoreEvents,
+                                         $unscanned, $openInLTFor, $nOpen, $sigmaOpen,
+                                         $advTrail): array {
+            // Sigma over open days only, then re-expressed as the
+            // per-calendar-day figure that reproduces the same buffer under the
+            // report's documented Safety = Z·σ·√LT identity, so the ADV and σ
+            // columns stay in the same units and order_report.php's header
+            // maths still reads true:
+            //     Z·σ_open·√openInLT  ==  Z·(σ_open·√(openInLT/LT))·√LT
+            $openInLT = $openInLTFor($lt);
+            $sigma = ($nOpen > 0 && $openInLT > 0) ? $sigmaOpen * sqrt($openInLT / $lt) : 0.0;
+
             $fc = null;
-        }
-        if ($fc !== null) {
-            $method = 'glm';
-            $adv    = $fc['avg_daily'];
-            $sigma  = $fc['sigma'];
-            $safety = $fc['safety'];
-            $S      = $fc['S'];
-            $G      = $fc['G'];
-            $par    = $fc['forecast'] + $fc['safety'];
-        } else {
-            $method = 'recent';
-            $S = 1.0;
-            $G = 1.0;
-            $safety = $z * $sigma * sqrt($itemLT);
-            $par    = ($adv * $itemLT) + $safety;
-        }
+            try {
+                $fc = op_forecast_item_cached($db, $name, $days, $today, $lt, $z,
+                                              $ignoreEvents, $unscanned);
+            } catch (\Throwable $e) {
+                $fc = null;
+            }
+            if ($fc !== null) {
+                return [
+                    'method' => 'glm',
+                    'adv'    => $fc['avg_daily'],
+                    'sigma'  => $fc['sigma'],
+                    'safety' => $fc['safety'],
+                    'S'      => $fc['S'],
+                    'G'      => $fc['G'],
+                    'par'    => $fc['forecast'] + $fc['safety'],
+                ];
+            }
+            $safety = $z * $sigma * sqrt($lt);
+            return [
+                'method' => 'recent',
+                'adv'    => $advTrail,
+                'sigma'  => $sigma,
+                'safety' => $safety,
+                'S'      => 1.0,
+                'G'      => 1.0,
+                'par'    => ($advTrail * $lt) + $safety,
+            ];
+        };
+
+        $m = $model($itemLT);
+        $method = $m['method'];
+        $adv    = $m['adv'];
+        $sigma  = $m['sigma'];
+        $safety = $m['safety'];
+        $S      = $m['S'];
+        $G      = $m['G'];
+        $par    = $m['par'];
         $stock = (float)($inv[$name]['count'] ?? 0);
         $effStock = $ignoreStock ? 0.0 : $stock;
         $orderReq = max(0.0, $par - $effStock);
+
+        // What the order would be over the report's Lead Time box instead, for
+        // an item whose own figures follow its alert's lead time. The reorder
+        // reminder offers both. Null when the two lead times are the same (or
+        // the item has no alert), so there is nothing second to say.
+        $boxOrder = null;
+        if ($ltFromAlert && $itemLT !== $leadTime) {
+            $boxOrder = max(0.0, $model($leadTime)['par'] - $effStock);
+        }
 
         // Everything above — demand, par, order request — is denominated in the
         // unit the pantry stocks and scans the item in. The vendor may quote its
@@ -432,6 +469,10 @@ function op_report_rows(PDO $db, array $opts = []): array {
             // the item's reorder alert rather than the report's Lead Time.
             'lead_time'      => $itemLT,
             'lt_from_alert'  => $ltFromAlert,
+            // The order over the report's Lead Time box, when that differs
+            // from 'lead_time' (see $boxOrder above); null otherwise.
+            'box_lead_time'  => $leadTime,
+            'box_order'      => $boxOrder,
         ];
     }
 
@@ -478,6 +519,8 @@ function op_report_rows(PDO $db, array $opts = []): array {
                 'days_left' => INF,
                 'lead_time'     => $leadTime,
                 'lt_from_alert' => false,
+                'box_lead_time' => $leadTime,
+                'box_order'     => null,
             ];
         }
     }
@@ -486,6 +529,14 @@ function op_report_rows(PDO $db, array $opts = []): array {
         return ($b['order'] <=> $a['order']) ?: strcasecmp($a['name'], $b['name']);
     });
 
+    return op_report_filter_rows($rows, $produceOnly, $purchasedOnly);
+}
+
+// The Produce Only / Purchased Only view filters, split out so a caller can
+// build the rows once unfiltered and filter them itself — the Order Report does,
+// because its Reorder Alerts item picker must offer every item whatever view
+// the recommendations table is showing.
+function op_report_filter_rows(array $rows, bool $produceOnly, bool $purchasedOnly): array {
     if ($produceOnly) {
         $rows = array_values(array_filter($rows, function ($r) {
             return $r['kind'] === 'produce';
@@ -520,17 +571,24 @@ function op_ensure_inventory_crates_column(PDO $db): void {
     }
 }
 
-// Ensure alerts.email_enabled exists, adding it if a stale db.php skipped the
-// migration. Cached per request so the PRAGMA check runs at most once.
+// Ensure alerts.email_enabled and alerts.email_days exist, adding them if a
+// stale db.php skipped the migrations. Cached per request so the PRAGMA check
+// runs at most once.
 function op_ensure_alert_email_column(PDO $db): void {
     static $ensured = false;
     if ($ensured) return;
     $ensured = true;
     try {
+        $have = [];
         foreach ($db->query("PRAGMA table_info(alerts)") as $c) {
-            if (($c['name'] ?? '') === 'email_enabled') return; // already present
+            $have[$c['name'] ?? ''] = true;
         }
-        $db->exec("ALTER TABLE alerts ADD COLUMN email_enabled INTEGER NOT NULL DEFAULT 0");
+        if (!isset($have['email_enabled'])) {
+            $db->exec("ALTER TABLE alerts ADD COLUMN email_enabled INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!isset($have['email_days'])) {
+            $db->exec("ALTER TABLE alerts ADD COLUMN email_days INTEGER NOT NULL DEFAULT 2");
+        }
     } catch (\Throwable $e) {
         // Concurrent add, or a read-only DB — leave it; the SELECT will surface
         // any real problem. Nothing else we can safely do here.
@@ -539,14 +597,22 @@ function op_ensure_alert_email_column(PDO $db): void {
 
 // Evaluate the reorder alerts against a set of report rows.
 //
-// Returns one entry per triggered alert (projected days-of-stock below the
-// alert's lead time):
-//   ['id', 'name', 'unit', 'days_left', 'order', 'lead_time_days',
-//    'email_enabled', 'days_text', 'order_text', 'text']
+// Returns one entry per triggered alert:
+//   ['id', 'name', 'unit', 'days_left', 'order', 'lead_time_days', 'email_days',
+//    'email_enabled', 'cover_days', 'days_text', 'days_phrase', 'order_text',
+//    'cover_phrase', 'box_order', 'box_order_text', 'box_cover_phrase', 'text',
+//    'email_text']
 // 'text' is a plain-text one-liner; callers render HTML from the parts.
 //
-// $emailEnabledOnly limits the result to alerts with the Email box ticked
-// (used by the cron mailer).
+// What "triggered" means depends on the caller:
+//   * The page ($emailEnabledOnly = false): projected days-of-stock below the
+//     alert's lead time — the reminder banner and the pre-ticked Restock rows.
+//   * The cron mailer ($emailEnabledOnly = true): the Email box is ticked and
+//     the item is down to the alert's own "Days of Stock" (email_days). Compared
+//     on the rounded figure the email prints, so a threshold of 2 sends exactly
+//     when the email would read "only 2 days of stock remaining" (or fewer). Independent of the
+//     lead time, so the email can stay quiet through the normal run-down
+//     between regular orders and speak up only when a stockout is close.
 function op_report_alerts(PDO $db, array $rows, bool $emailEnabledOnly = false): array {
     // Safety net: the email_enabled column is normally added by db.php's
     // migrateAddAlertEmailEnabled(). If an older db.php is still deployed, that
@@ -559,21 +625,54 @@ function op_report_alerts(PDO $db, array $rows, bool $emailEnabledOnly = false):
     $byName = [];
     foreach ($rows as $r) $byName[$r['name']] = $r;
 
-    $sql = "SELECT id, generic_name, lead_time_days, email_enabled, last_triggered
+    $sql = "SELECT id, generic_name, lead_time_days, email_enabled, email_days, last_triggered
             FROM alerts WHERE enabled=1";
     if ($emailEnabledOnly) $sql .= " AND email_enabled=1";
 
     $out = [];
     foreach ($db->query($sql) as $a) {
         $r = $byName[$a['generic_name']] ?? null;
-        if ($r === null || !($r['days_left'] < $a['lead_time_days'])) continue;
+        if ($r === null) continue;
+        $fires = $emailEnabledOnly
+            // days_left is INF for an item with no demand, and round(INF) stays
+            // INF, so it never emails.
+            ? (round($r['days_left']) <= (int)$a['email_days'])
+            : ($r['days_left'] < $a['lead_time_days']);
+        if (!$fires) continue;
 
         // 'each' items round up (whole units, fully cover demand); days-left is
         // always a whole number per operator request.
-        $orderText = ($r['unit'] === 'each')
-            ? (string)(int)ceil($r['order'])
-            : number_format($r['order'], 1);
+        $fmtOrder = function (float $q) use ($r): string {
+            return ($r['unit'] === 'each') ? (string)(int)ceil($q) : number_format($q, 1);
+        };
+        $coverFor = function (int $d): string {
+            return 'to cover the next ' . ($d === 1 ? 'day' : $d . ' days');
+        };
+        $orderText = $fmtOrder((float)$r['order']);
         $daysText = number_format($r['days_left'], 0);
+        // The days the order amount covers: the row's own lead time, i.e. the
+        // alert's Lead Time when the item has one, else the report's Lead Time
+        // box — the window the par (and so the amount) was computed over.
+        $coverDays = (int)($r['lead_time'] ?? $a['lead_time_days']);
+        // Rounds to 0 days (under half a day left) → "out of stock".
+        $outOfStock  = ($daysText === '0');
+        $daysPhrase  = $outOfStock
+            ? 'out of stock'
+            : $daysText . ($daysText === '1' ? ' day' : ' days') . ' of stock remaining';
+        $coverPhrase = $coverFor($coverDays);
+
+        // The same order over the report's Lead Time box, when it differs from
+        // the alert's lead time, so the reminder can offer both: "order 217
+        // each to cover the next 14 days or order 85 each to cover the next 5
+        // days". Empty strings when there is no second amount.
+        $boxOrderText = '';
+        $boxCoverPhrase = '';
+        if (isset($r['box_order']) && $r['box_order'] !== null) {
+            $boxOrderText   = $fmtOrder((float)$r['box_order']);
+            $boxCoverPhrase = $coverFor((int)$r['box_lead_time']);
+        }
+        $boxSuffix = $boxOrderText === '' ? ''
+            : ' or order ' . $boxOrderText . ' ' . $r['unit'] . ' ' . $boxCoverPhrase;
 
         $out[] = [
             'id'             => (int)$a['id'],
@@ -582,12 +681,30 @@ function op_report_alerts(PDO $db, array $rows, bool $emailEnabledOnly = false):
             'days_left'      => $r['days_left'],
             'order'          => $r['order'],
             'lead_time_days' => (int)$a['lead_time_days'],
+            'email_days'     => (int)$a['email_days'],
             'email_enabled'  => (int)$a['email_enabled'],
             'last_triggered' => $a['last_triggered'],
+            'cover_days'     => $coverDays,
             'days_text'      => $daysText,
+            'days_phrase'    => $daysPhrase,
             'order_text'     => $orderText,
-            'text'           => $r['name'] . ': only ' . $daysText
-                              . ' days of stock — order at least ' . $orderText . ' ' . $r['unit'],
+            'cover_phrase'   => $coverPhrase,
+            'box_order'      => $r['box_order'] ?? null,
+            'box_order_text' => $boxOrderText,
+            'box_cover_phrase' => $boxCoverPhrase,
+            // The page reminder, e.g.
+            //   "Bananas: 7 days of stock remaining — order 206.6 lb to cover the next 14 days"
+            // plus " or order 74.2 lb to cover the next 5 days" when the
+            // report's Lead Time box differs from the alert's lead time.
+            'text'           => $r['name'] . ': ' . $daysPhrase
+                              . ' — order ' . $orderText . ' ' . $r['unit'] . ' ' . $coverPhrase
+                              . $boxSuffix,
+            // The emailed reminder carries no amount, e.g.
+            //   "Bananas: only 2 days of stock remaining"   (or "Bananas: out of stock")
+            // An amount in an email is a snapshot of that morning's stock and
+            // is already too small by the time the order is placed; the Order
+            // Now page recalculates it at ordering time.
+            'email_text'     => $r['name'] . ': ' . ($outOfStock ? '' : 'only ') . $daysPhrase,
         ];
     }
     return $out;

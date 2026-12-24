@@ -19,20 +19,83 @@ requireAllowedIP();
 $db   = getDB();           // openpantry.db
 $pdb  = picklistDB();      // picklist.db (read-only; may be null)
 
+// Category reorder (see "Reorder Categories" below). The kiosk itself needs no
+// login, but this control is administrator only: it shows, and this handler
+// answers, only for the administrator's auth cookie — not a supervisor's.
+// The new order also drives the printed Delivery Order Form and the
+// Packing & Delivery List (deliveryCategoryOrder in db.php).
+$isAdmin = (fpAuthRole() === 'admin');
+if (($_POST['action'] ?? '') === 'reorder_categories') {
+    header('Content-Type: application/json');
+    if (!$isAdmin) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Only the administrator can reorder categories. Sign in with the administrator password and reload.']);
+        exit;
+    }
+    if (!$pdb) {
+        echo json_encode(['ok' => false, 'error' => 'The PantryPrep database (picklist.db) was not found.']);
+        exit;
+    }
+    $shown = $_POST['order'] ?? [];
+    try {
+        saveDeliveryCategoryOrder($pdb, is_array($shown) ? $shown : []);
+        echo json_encode(['ok' => true]);
+    } catch (InvalidArgumentException $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    } catch (\Throwable $e) {
+        error_log('OpenPantry: delivery category reorder failed — ' . $e->getMessage());
+        echo json_encode(['ok' => false, 'error' => 'The new order could not be saved. Please try again.']);
+    }
+    exit;
+}
+
+// "Add Split" (administrator only, like the reorder): the category that starts
+// a new page on the printed Delivery Order Form and Packing & Delivery List;
+// an empty category removes the split. See deliveryFormSplitCategory() in db.php.
+if (($_POST['action'] ?? '') === 'set_form_split') {
+    header('Content-Type: application/json');
+    if (!$isAdmin) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Only the administrator can set the split. Sign in with the administrator password and reload.']);
+        exit;
+    }
+    $cat   = trim((string)($_POST['category'] ?? ''));
+    $known = deliveryCategoryOrder(buildDeliveryItems($db, $pdb));
+    if ($cat !== '' && !in_array($cat, $known, true)) {
+        echo json_encode(['ok' => false, 'error' => "“{$cat}” is not on the delivery menu. Reload the page."]);
+        exit;
+    }
+    if ($cat !== '' && $cat === ($known[0] ?? null)) {
+        echo json_encode(['ok' => false, 'error' => 'A new page can\'t begin with the first category: the page before it would have no items.']);
+        exit;
+    }
+    setSetting('delivery_form_split', $cat);
+    echo json_encode(['ok' => true, 'category' => $cat]);
+    exit;
+}
+
 $items     = buildDeliveryItems($db, $pdb);
+// "in stock", or "available" when Settings -> Delivery Menu Stock offers
+// items whatever their count.
+$availWord = deliveryIgnoresStock() ? 'available' : 'in stock';
 $catOrder  = deliveryCategoryOrder($items);
 $totalCnt  = array_sum(array_map('count', $items));
+$splitCat  = $isAdmin ? deliveryFormSplitCategory() : '';
 
 $cities = deliveryCities();
 
+// Weekly reset at 11:00 PM on the delivery day (db.php), so the rotation
+// starts over here even if the client manager hasn't been opened since.
+deliveryRoundRollover($db);
+
 // Saved clients still awaiting a delivery this round: enabled, not yet printed.
 // The form cycles through these to pre-fill the "New Delivery" fields.
-$clients = array_map('fsDecryptClientFields', $db->query(
-    "SELECT id, name, adults, children, grp, address, city, phone, volunteer
+$clients = deliveryAttachVolunteers(array_map('fsDecryptClientFields', $db->query(
+    "SELECT id, name, adults, children, grp, address, city, phone, volunteer_id
        FROM delivery_clients
-      WHERE enabled = 1 AND delivered_at IS NULL
+      WHERE enabled = 1 AND orderahead = 0 AND delivered_at IS NULL
       ORDER BY sort_order, id"
-)->fetchAll());
+)->fetchAll()), deliveryVolunteers($db));
 
 // Group options for the kiosk picker: the admin-managed list, plus any group
 // a pending client carries that was later removed from the list — otherwise
@@ -152,16 +215,62 @@ renderHead('Deliveries');
       <h2 style="margin:0;">Available Items</h2>
       <input type="search" id="itemSearch" class="dp-search"
              placeholder="🔍 Filter items by name…" oninput="applyVisibility()" autocomplete="off">
-      <span id="itemCount" style="font-size:.8rem; color:#777;"><?= $totalCnt ?> in stock</span>
+      <span id="itemCount" style="font-size:.8rem; color:#777;"><?= $totalCnt ?> <?= $availWord ?></span>
+      <?php if ($isAdmin && count($catOrder) > 1): ?>
+        <div class="dp-admin-btns">
+          <button type="button" id="reorderBtn" class="btn btn-secondary dp-reorder-btn"
+                  onclick="toggleCategoryReorder()"
+                  title="Administrator: drag categories into a new order">↕ Reorder Categories</button>
+          <button type="button" id="splitBtn" class="btn btn-secondary dp-reorder-btn"
+                  onclick="toggleSplitPick()"
+                  title="Administrator: choose the category that starts a new page on the printed Delivery Order Form and Packing &amp; Delivery List"><?= $splitCat !== '' ? '✂ Change Split' : '✂ Add Split' ?></button>
+        </div>
+      <?php endif; ?>
     </div>
 
-    <?php if ($totalCnt === 0): ?>
-      <p style="color:#777; padding:14px 0;">No items currently in stock. Add inventory before taking deliveries.</p>
+    <?php if ($isAdmin): ?>
+      <div id="reorderHint" class="dp-reorder-hint" style="display:none;">
+        Drag a category by its <strong>⋮⋮</strong> handle. Each move saves right away and
+        also sets the order on the printed Delivery Order Form and Packing &amp; Delivery List.
+        <span id="reorderStatus" class="dp-reorder-status"></span>
+      </div>
+      <div id="splitHint" class="dp-reorder-hint" style="display:none;">
+        Click the category that should start a <strong>new page</strong> on the printed
+        Delivery Order Form and Packing &amp; Delivery List. Every client's sheets then
+        break there, and run on to more pages only if a part is too long for one.
+        <span id="splitNow"></span>
+        <button type="button" id="splitRemove" class="btn btn-secondary dp-split-remove"
+                onclick="saveFormSplit('')"<?= $splitCat === '' ? ' style="display:none;"' : '' ?>>Remove Split</button>
+        <span id="splitStatus" class="dp-reorder-status"></span>
+      </div>
     <?php endif; ?>
 
+    <?php if ($totalCnt === 0): ?>
+      <p style="color:#777; padding:14px 0;"><?= deliveryIgnoresStock()
+        ? 'No items are marked Deliverable. Turn on Deliverable in Inventory before taking deliveries.'
+        : 'No items currently in stock. Add inventory before taking deliveries.' ?></p>
+    <?php endif; ?>
+
+    <?php
+      // Categories the reorder can store: the ones in PantryPrep's categories
+      // list. Any other name an item carries always lists last, so it gets no
+      // drag handle.
+      $orderable = array_flip(deliveryCategoryTableOrder($pdb) ?? []);
+    ?>
+    <div id="dpCats">
     <?php foreach ($catOrder as $cat): ?>
-      <div class="dp-cat" data-category="<?= htmlspecialchars($cat) ?>">
-        <h3 class="dp-cat-h"><?= htmlspecialchars($cat) ?></h3>
+      <div class="dp-cat<?= $splitCat === $cat ? ' dp-split-at' : '' ?>" data-category="<?= htmlspecialchars($cat) ?>"
+           <?= isset($orderable[$cat]) ? 'data-orderable="1"' : '' ?>>
+        <h3 class="dp-cat-h">
+          <?php if ($isAdmin): ?>
+            <?php if (isset($orderable[$cat])): ?>
+              <span class="dp-drag" draggable="true" title="Drag to reorder" aria-label="Drag to reorder <?= htmlspecialchars($cat) ?>">⋮⋮</span>
+            <?php else: ?>
+              <span class="dp-drag dp-drag-off" title="Not in the PantryPrep categories list, so it always lists last">·</span>
+            <?php endif; ?>
+          <?php endif; ?>
+          <?= htmlspecialchars($cat) ?>
+        </h3>
         <div class="dp-grid">
           <?php foreach ($items[$cat] as $idx => $it):
             $rid = 'opt_' . preg_replace('/[^A-Za-z0-9]/', '_', $it['key']) . '_' . $idx;
@@ -185,11 +294,36 @@ renderHead('Deliveries');
                   <?php endforeach; ?>
                 </select>
               <?php endif; ?>
+              <?php
+                // The amount panel (see refreshAmounts): what goes on the
+                // Packing & Delivery List for this item, worked out the same
+                // way as deliveryItemQuantity(), and adjustable by hand.
+                $byWeight = !empty($it['has_factor']) && ($it['unit'] ?? 'each') === 'lb';
+              ?>
+              <div class="dp-amt"
+                   data-key="<?= htmlspecialchars($it['key']) ?>"
+                   data-by-weight="<?= $byWeight ? '1' : '0' ?>"
+                   data-has-factor="<?= !empty($it['has_factor']) ? '1' : '0' ?>"
+                   data-factor="<?= htmlspecialchars((string)(float)($it['family_factor'] ?? 1)) ?>"
+                   data-use-adults="<?= (int)($it['use_adults'] ?? 0) ?>"
+                   data-use-children="<?= (int)($it['use_children'] ?? 0) ?>"
+                   data-lb-each="<?= htmlspecialchars((string)(float)($it['lb_per_each'] ?? 0)) ?>">
+                <div class="dp-amt-calc"></div>
+                <div class="dp-amt-row">
+                  <input type="number" class="dp-amt-in" inputmode="decimal"
+                         min="<?= $byWeight ? '0.01' : '1' ?>" max="<?= $byWeight ? '500' : '999' ?>"
+                         step="<?= $byWeight ? '0.01' : '1' ?>"
+                         aria-label="<?= $byWeight ? 'Weight in pounds' : 'Quantity' ?> for <?= htmlspecialchars($it['name']) ?>">
+                  <span class="dp-amt-unit"><?= $byWeight ? 'lb' : 'each' ?></span>
+                  <button type="button" class="dp-amt-reset" title="Back to the calculated amount">↺</button>
+                </div>
+              </div>
             </div>
           <?php endforeach; ?>
         </div>
       </div>
     <?php endforeach; ?>
+    </div>
 
     <div class="dp-submit-row">
       <!-- Mirrors the PantryPrep counter form's "DONE" button: the click
@@ -271,6 +405,21 @@ renderHead('Deliveries');
     background: var(--green); border-color: var(--green); color: #fff;
   }
   .dp-size { display: none; font-size: .85rem; padding: 8px; }
+  /* Amount panel: drops down under a selected item. */
+  .dp-amt {
+    display: none; padding: 8px 10px; border: 1px solid var(--border);
+    border-radius: 8px; background: #fff; font-size: .8rem; color: #555;
+  }
+  .dp-item input[type="checkbox"]:checked ~ .dp-amt { display: block; }
+  .dp-amt-calc { line-height: 1.3; margin-bottom: 6px; }
+  .dp-amt-row { display: flex; align-items: center; gap: 6px; }
+  .dp-amt-in { width: 6.5em !important; font-size: 1rem !important; font-weight: 700; padding: 6px 8px !important; }
+  .dp-amt-unit { font-weight: 700; color: var(--text); }
+  .dp-amt-reset { margin-left: auto; padding: 4px 9px; font-size: .9rem; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 6px; background: var(--cat-bg); visibility: hidden; }
+  .dp-amt.manual { border-color: #D9A400; background: #FFF8E1; }
+  .dp-amt.manual .dp-amt-reset { visibility: visible; }
+  .dp-amt-note { color: #8a6d00; font-weight: 700; }
 
   .dp-submit-row {
     padding: 18px 20px 0; margin-top: 14px;
@@ -286,6 +435,58 @@ renderHead('Deliveries');
     width: 100%; cursor: pointer;
   }
   .dp-done-btn:disabled { opacity: .6; cursor: progress; }
+
+  /* Administrator category reorder. Outside reorder mode the handles are
+     hidden; inside it every category collapses to its heading (all of them,
+     even ones the search or kids-only filter would hide) so they are short
+     enough to drag, and the form below is out of the way. */
+  .dp-reorder-btn { margin-left: auto; padding: 6px 12px; font-size: .82rem; }
+  /* Reorder Categories with Add Split below it, the same width. */
+  .dp-admin-btns { margin-left: auto; display: flex; flex-direction: column; gap: 6px; }
+  .dp-admin-btns .dp-reorder-btn { margin-left: 0; }
+  .dp-split-remove { padding: 3px 10px; font-size: .78rem; margin-left: 6px; }
+  /* The administrator's split: a dashed line above the category that starts a
+     new page on the printed form and packing list. A pseudo-element, so it
+     travels with the category when it is dragged to a new place. */
+  .dp-cat.dp-split-at::before {
+    content: '✂ A new printed page starts here (order form and packing list)';
+    display: block; margin: 4px 0 10px; padding-top: 6px;
+    border-top: 2px dashed var(--brown); color: var(--brown);
+    font-size: .75rem; font-weight: 700;
+  }
+  /* Choosing the split: categories collapse to their headings as in reorder
+     mode, and each heading is a button. The first can't start a new page. */
+  #dpCats.dp-splitting .dp-cat { display: block !important; margin-top: 6px; }
+  #dpCats.dp-splitting .dp-grid { display: none; }
+  #dpCats.dp-splitting .dp-cat-h {
+    margin: 0; padding: 10px 12px; background: #fff; cursor: pointer;
+    border: 2px solid var(--border); border-radius: 8px;
+  }
+  #dpCats.dp-splitting .dp-cat-h:hover { border-color: var(--brown); }
+  #dpCats.dp-splitting .dp-cat:first-child .dp-cat-h { cursor: not-allowed; color: #aaa; }
+  #dpCats.dp-splitting .dp-cat:first-child .dp-cat-h:hover { border-color: var(--border); }
+  .dp-split-mode .dp-submit-row { display: none; }
+  .dp-reorder-hint {
+    background: var(--cat-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 12px; font-size: .82rem; color: #555; margin-bottom: 8px;
+  }
+  .dp-reorder-status { font-weight: 700; margin-left: 6px; }
+  .dp-drag { display: none; }
+  #dpCats.dp-reordering .dp-cat { display: block !important; margin-top: 6px; }
+  #dpCats.dp-reordering .dp-grid { display: none; }
+  #dpCats.dp-reordering .dp-cat-h {
+    display: flex; align-items: center; gap: 10px; margin: 0;
+    padding: 10px 12px; background: #fff;
+    border: 2px solid var(--border); border-radius: 8px;
+  }
+  #dpCats.dp-reordering .dp-drag {
+    display: inline-block; cursor: grab; color: #999;
+    font-size: 1.1rem; padding: 0 4px; user-select: none;
+  }
+  #dpCats.dp-reordering .dp-drag:active { cursor: grabbing; color: var(--brown); }
+  #dpCats.dp-reordering .dp-drag-off { cursor: default; color: #ccc; }
+  #dpCats .dp-cat.dp-dragging { opacity: .35; }
+  .dp-reorder-mode .dp-submit-row { display: none; }
 </style>
 
 <script>
@@ -352,7 +553,11 @@ function populateClient(idx) {
   document.getElementById('clientPrev').disabled = (idx === 0);
   document.getElementById('clientNext').disabled = (idx === DP_CLIENTS.length - 1);
 
-  // Children count drives which kids-only items are visible.
+  // A hand-adjusted amount was for the previous household: back to calculated.
+  document.querySelectorAll('.dp-amt.manual').forEach(function (p) { setManual(p, false); });
+
+  // Children count drives which kids-only items are visible (and, through
+  // applyVisibility, every item's calculated amount).
   if (typeof updateChildrenOnly === 'function') updateChildrenOnly();
 
   // Lock the populated client fields — they're edited in the client manager.
@@ -395,12 +600,96 @@ function applyVisibility() {
     var cat = c.getAttribute('data-category');
     c.style.display = perCat[cat] ? '' : 'none';
   });
+  refreshAmounts();
   var total = Object.keys(perCat).reduce(function (s, k) { return s + perCat[k]; }, 0);
-  document.getElementById('itemCount').textContent = q ? (total + ' matching') : (total + ' in stock');
+  document.getElementById('itemCount').textContent = q ? (total + ' matching') : (total + ' ' + <?= json_encode($availWord) ?>);
 }
 
 // Children select change re-evaluates which kids-only items are shown.
 function updateChildrenOnly() { applyVisibility(); }
+
+// ── Amount panel ──────────────────────────────────────────────────────────
+// Selecting an item drops down the amount it adds to the Packing & Delivery
+// List, worked out from the household exactly as deliveryItemQuantity() in
+// db.php does on the server, with the working shown. The amount can be
+// typed over: the field is only named (amt[key], posted) once it has been,
+// so an untouched item is left to the server's own calculation. ↺ puts the
+// calculated amount back. Changing Adults/Children recalculates untouched
+// items; moving to another client clears the hand adjustments.
+function fmtNum(n) { return String(Math.round(n * 100) / 100); }
+
+function calcAmount(p, adults, children) {
+  adults = Math.max(1, adults);
+  children = Math.max(0, children);
+  var family = Math.min(adults + children / 2, 5);
+  if (family < 1) family = 1;
+  var factor = parseFloat(p.getAttribute('data-factor')) || 0;
+  if (factor <= 0) factor = 1;
+  if (p.getAttribute('data-has-factor') !== '1') {
+    return { value: 1, text: '1 per delivery' };
+  }
+  if (p.getAttribute('data-by-weight') === '1') {
+    var people = Math.max(1, adults + children);
+    var w = Math.round(factor * people * 100) / 100;
+    if (w <= 0) w = factor;
+    return { value: w, text: fmtNum(factor) + ' lb × ' + people + ' ' + (people === 1 ? 'person' : 'people') + ' = ' + fmtNum(w) + ' lb' };
+  }
+  var useA = p.getAttribute('data-use-adults') === '1';
+  var useC = p.getAttribute('data-use-children') === '1';
+  var count, what;
+  if (useC && !useA)      { count = children; what = children + (children === 1 ? ' child' : ' children'); }
+  else if (useA && !useC) { count = adults;   what = adults + (adults === 1 ? ' adult' : ' adults'); }
+  else                    { count = family;   what = 'family size ' + fmtNum(family); }
+  if (count < 1) count = 1;
+  var qty = Math.ceil(count * factor);
+  if (qty < 1) qty = 1;
+  return { value: qty, text: what + ' × ' + fmtNum(factor) + ', rounded up = ' + qty + ' each' };
+}
+
+// "or N each" for a weight, when the item has an Avg Wt (deliveryWeightLabel).
+function eachNote(p, lbs) {
+  var lbEach = parseFloat(p.getAttribute('data-lb-each')) || 0;
+  if (p.getAttribute('data-by-weight') !== '1' || lbEach <= 0 || !(lbs > 0)) return '';
+  return ' (about ' + Math.max(1, Math.round(lbs / lbEach)) + ' each)';
+}
+
+function setManual(p, on) {
+  var inp = p.querySelector('.dp-amt-in');
+  p.classList.toggle('manual', on);
+  if (on) inp.name = 'amt[' + p.getAttribute('data-key') + ']';
+  else inp.removeAttribute('name');
+}
+
+function showAmount(p) {
+  var adults   = parseInt(document.getElementById('adults').value, 10) || 1;
+  var children = parseInt(document.getElementById('children').value, 10) || 0;
+  var c   = calcAmount(p, adults, children);
+  var inp = p.querySelector('.dp-amt-in');
+  if (!p.classList.contains('manual')) inp.value = c.value;
+  var calc = p.querySelector('.dp-amt-calc');
+  calc.textContent = 'Calculated: ' + c.text + eachNote(p, c.value);
+  if (p.classList.contains('manual')) {
+    var note = document.createElement('div');
+    note.className = 'dp-amt-note';
+    note.textContent = 'Adjusted by hand' + eachNote(p, parseFloat(inp.value));
+    calc.appendChild(note);
+  }
+}
+
+function refreshAmounts() { document.querySelectorAll('.dp-amt').forEach(showAmount); }
+
+document.querySelectorAll('.dp-amt').forEach(function (p) {
+  var inp = p.querySelector('.dp-amt-in');
+  inp.addEventListener('input', function () { setManual(p, true); showAmount(p); });
+  // Typing in the panel shouldn't toggle the item (it sits inside .dp-item).
+  inp.addEventListener('click', function (e) { e.stopPropagation(); });
+  p.querySelector('.dp-amt-reset').addEventListener('click', function (e) {
+    e.stopPropagation();
+    setManual(p, false);
+    showAmount(p);
+  });
+});
+document.getElementById('adults').addEventListener('change', refreshAmounts);
 
 // Reveal the size dropdown when an item with sizes is selected.
 document.querySelectorAll('.dp-item[data-has-size] input[type="checkbox"]').forEach(function (cb) {
@@ -441,6 +730,23 @@ function validateForm() {
   }
   if (document.querySelectorAll('input[name="item[]"]:checked').length === 0) {
     showFormError('Select at least one item before submitting.');
+    return false;
+  }
+  // Hand-adjusted amounts on selected items must be usable numbers.
+  var bad = null;
+  document.querySelectorAll('.dp-item').forEach(function (it) {
+    var cb = it.querySelector('input[name="item[]"]');
+    var p  = it.querySelector('.dp-amt.manual');
+    if (bad || !cb || !cb.checked || !p) return;
+    var inp = p.querySelector('.dp-amt-in');
+    var v = parseFloat(inp.value);
+    var byW = p.getAttribute('data-by-weight') === '1';
+    if (!(v > 0) || v > (byW ? 500 : 999) || (!byW && Math.round(v) !== v)) bad = { it: it, inp: inp, byW: byW };
+  });
+  if (bad) {
+    var nm = bad.it.querySelector('label').textContent.trim();
+    showFormError('Enter ' + (bad.byW ? 'a weight above 0 (up to 500 lb)' : 'a whole number from 1 to 999') + ' for ' + nm + ', or tap ↺ for the calculated amount.');
+    bad.inp.focus();
     return false;
   }
   return true;
@@ -485,6 +791,185 @@ document.getElementById('deliveryForm').addEventListener('submit', function (e) 
       showFormError('Network error: ' + err.message);
     });
 });
+
+// ── Category reorder (administrator only) ─────────────────────────────────
+// Same drag pattern as the client list in client/client.php: only the ⋮⋮
+// handle is draggable, dragover live-reorders the blocks, and the new order
+// is POSTed once on drop. The server answers this only for the administrator
+// (index.php top), so the button below only renders for them too.
+var DP_IS_ADMIN = <?= $isAdmin ? 'true' : 'false' ?>;
+
+function toggleCategoryReorder() {
+  var cats = document.getElementById('dpCats');
+  var on   = !cats.classList.contains('dp-reordering');
+  if (on && cats.classList.contains('dp-splitting')) toggleSplitPick();
+  cats.classList.toggle('dp-reordering', on);
+  document.getElementById('deliveryForm').classList.toggle('dp-reorder-mode', on);
+  document.getElementById('reorderHint').style.display = on ? '' : 'none';
+  document.getElementById('reorderStatus').textContent = '';
+  var btn = document.getElementById('reorderBtn');
+  btn.textContent = on ? '✓ Done Reordering' : '↕ Reorder Categories';
+  // Leaving reorder mode hands visibility back to the search / kids filters.
+  if (!on) applyVisibility();
+}
+
+(function () {
+  if (!DP_IS_ADMIN) return;
+  var box = document.getElementById('dpCats');
+  if (!box) return;
+  var dragCat = null;
+
+  box.querySelectorAll('.dp-drag[draggable="true"]').forEach(function (handle) {
+    handle.addEventListener('dragstart', function (e) {
+      if (!box.classList.contains('dp-reordering')) { e.preventDefault(); return; }
+      dragCat = handle.closest('.dp-cat');
+      e.dataTransfer.effectAllowed = 'move';
+      // Some browsers (notably Firefox) won't start a drag without data.
+      try { e.dataTransfer.setData('text/plain', dragCat.getAttribute('data-category') || ''); } catch (_) {}
+      try { e.dataTransfer.setDragImage(dragCat, 20, 12); } catch (_) {}
+      setTimeout(function () { if (dragCat) dragCat.classList.add('dp-dragging'); }, 0);
+    });
+    handle.addEventListener('dragend', function () {
+      if (!dragCat) return;
+      dragCat.classList.remove('dp-dragging');
+      dragCat = null;
+      saveCategoryOrder();
+    });
+  });
+
+  // The orderable block whose midpoint is just below the cursor; the dragged
+  // block goes before it. Null past the last one: drop after the last
+  // orderable block, so categories that can't be ordered stay at the end.
+  function blockAfter(y) {
+    var closest = { offset: Number.NEGATIVE_INFINITY, el: null };
+    box.querySelectorAll('.dp-cat[data-orderable]:not(.dp-dragging)').forEach(function (el) {
+      var r = el.getBoundingClientRect();
+      var off = y - r.top - r.height / 2;
+      if (off < 0 && off > closest.offset) closest = { offset: off, el: el };
+    });
+    return closest.el;
+  }
+
+  box.addEventListener('dragover', function (e) {
+    if (!dragCat) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    var after = blockAfter(e.clientY);
+    if (after) {
+      if (after !== dragCat && after.previousElementSibling !== dragCat) box.insertBefore(dragCat, after);
+    } else {
+      var ord  = box.querySelectorAll('.dp-cat[data-orderable]');
+      var last = ord[ord.length - 1];
+      if (last && last !== dragCat) box.insertBefore(dragCat, last.nextElementSibling);
+    }
+  });
+
+  var lastSaved = currentOrder().join('\n');
+  function currentOrder() {
+    return Array.prototype.map.call(
+      box.querySelectorAll('.dp-cat[data-orderable]'),
+      function (el) { return el.getAttribute('data-category'); }
+    );
+  }
+
+  function saveCategoryOrder() {
+    var order = currentOrder();
+    if (order.join('\n') === lastSaved) return; // dropped where it started
+    var status = document.getElementById('reorderStatus');
+    status.style.color = '#777';
+    status.textContent = 'Saving…';
+    var fd = new FormData();
+    fd.append('action', 'reorder_categories');
+    order.forEach(function (c) { fd.append('order[]', c); });
+    fetch('index.php', { method: 'POST', body: fd, credentials: 'same-origin' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data.ok) throw new Error(data.error || 'Save failed');
+        lastSaved = order.join('\n');
+        status.style.color = 'var(--green)';
+        status.textContent = '✓ Saved';
+      })
+      .catch(function (err) {
+        status.style.color = '#C62828';
+        status.textContent = '⚠ ' + err.message + ' Reload to see the saved order.';
+      });
+  }
+})();
+
+// ── Add Split (administrator only) ────────────────────────────────────────
+// Click a category heading to make it start a new page on the printed Delivery
+// Order Form (print_menus.php) and Packing & Delivery List
+// (print_packing_lists.php); it saves right away. "Remove Split" clears it.
+var DP_SPLIT = <?= json_encode($splitCat) ?>;
+
+function toggleSplitPick() {
+  var cats = document.getElementById('dpCats');
+  var on   = !cats.classList.contains('dp-splitting');
+  if (on && cats.classList.contains('dp-reordering')) toggleCategoryReorder();
+  cats.classList.toggle('dp-splitting', on);
+  document.getElementById('deliveryForm').classList.toggle('dp-split-mode', on);
+  document.getElementById('splitHint').style.display = on ? '' : 'none';
+  document.getElementById('splitStatus').textContent = '';
+  showSplitState();
+  if (!on) applyVisibility();
+}
+
+function showSplitState() {
+  var cats = document.getElementById('dpCats');
+  var btn  = document.getElementById('splitBtn');
+  if (btn) {
+    btn.textContent = cats.classList.contains('dp-splitting') ? '✓ Done'
+                    : (DP_SPLIT ? '✂ Change Split' : '✂ Add Split');
+  }
+  document.getElementById('splitNow').textContent = DP_SPLIT
+    ? 'A new page now begins with ' + DP_SPLIT + '.'
+    : 'No split is set: a client\'s sheet takes another page only when the last one is full.';
+  document.getElementById('splitRemove').style.display = DP_SPLIT ? '' : 'none';
+  cats.querySelectorAll('.dp-cat').forEach(function (c) {
+    c.classList.toggle('dp-split-at', !!DP_SPLIT && c.getAttribute('data-category') === DP_SPLIT);
+  });
+}
+
+function saveFormSplit(cat) {
+  var status = document.getElementById('splitStatus');
+  status.style.color = '#777';
+  status.textContent = 'Saving…';
+  var fd = new FormData();
+  fd.append('action', 'set_form_split');
+  fd.append('category', cat);
+  fetch('index.php', { method: 'POST', body: fd, credentials: 'same-origin' })
+    .then(function (r) { return r.json(); })
+    .then(function (data) {
+      if (!data.ok) throw new Error(data.error || 'Save failed');
+      DP_SPLIT = data.category;
+      showSplitState();
+      status.style.color = 'var(--green)';
+      status.textContent = '✓ Saved';
+    })
+    .catch(function (err) {
+      status.style.color = '#C62828';
+      status.textContent = '⚠ ' + err.message;
+    });
+}
+
+(function () {
+  if (!DP_IS_ADMIN) return;
+  var box = document.getElementById('dpCats');
+  if (!box) return;
+  box.addEventListener('click', function (e) {
+    if (!box.classList.contains('dp-splitting')) return;
+    var h = e.target.closest('.dp-cat-h');
+    if (!h) return;
+    var cat = h.closest('.dp-cat');
+    if (cat === box.firstElementChild) {
+      var status = document.getElementById('splitStatus');
+      status.style.color = '#C62828';
+      status.textContent = '⚠ A new page can\'t begin with the first category.';
+      return;
+    }
+    saveFormSplit(cat.getAttribute('data-category'));
+  });
+})();
 
 // Initial state: children defaults to 0, so kids-only items start hidden
 // (also rendered with inline display:none server-side to avoid a flash).

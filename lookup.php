@@ -56,6 +56,24 @@ require_once __DIR__ . '/openai.php';
 // unit of the same item back through the Identify window.
 const STORE_KEY_LEN = 6;
 
+// Items with no barcode at all (loose donations, bulk goods) still need a
+// Generic Name before they can be counted on the Inventory page or offered on
+// the order form and delivery menus, and the name lives in upc_lookup. Lookup
+// Tables -> Add Non-produce Item Manually -> No barcode stores one under an internal key
+// made of this prefix and random hex: never all digits, so no scanner can
+// produce it and it can't collide with a real barcode, yet the row behaves like
+// any other (rename, recall, delete, Deduplicate). The scanning station can
+// still record the item by picking its name in the name search.
+const NO_BARCODE_PREFIX = 'nobarcode-';
+
+function isNoBarcodeKey(string $code): bool {
+    return strncmp(trim($code), NO_BARCODE_PREFIX, strlen(NO_BARCODE_PREFIX)) === 0;
+}
+
+function newNoBarcodeKey(): string {
+    return NO_BARCODE_PREFIX . bin2hex(random_bytes(5));
+}
+
 // UNIDENTIFIED_NAME — the placeholder generic name this file writes while
 // Settings -> Ignore Unknown Items is on. Defined in db.php, beside the
 // unidentified-UPC helpers and for the same reason: the Order Report and the
@@ -128,6 +146,9 @@ function storeLabelSql(string $col): string {
 
 function classifyBarcode(string $code): string {
     $code = trim($code);
+    // A no-barcode item picked by name at the station: resolved from the cache
+    // like a UPC (lookupBarcode never sends one to Open Food Facts).
+    if (isNoBarcodeKey($code)) return 'packaged';
     if ($code === '' || !ctype_digit($code)) return 'invalid';
     $len = strlen($code);
     // Produce PLU: 4 or 5 digits.
@@ -281,6 +302,13 @@ function lookupBarcode(string $code): array {
     $stmt = $db->prepare('SELECT brand_name, generic_name, recalled FROM upc_lookup WHERE upc = ?');
     $stmt->execute([$code]);
     $row = $stmt->fetch();
+    // A no-barcode key exists only as its Lookup Tables row. Gone from there
+    // (deleted while a station still showed it), there is nothing to look up
+    // and nothing to name: refuse it rather than asking Open Food Facts.
+    if (!$row && isNoBarcodeKey($code)) {
+        return ['ok' => false, 'barcode' => $code,
+                'error' => 'That item no longer exists in Lookup Tables.'];
+    }
     // Set only when the name came from the item key, so the station reports the
     // key it actually resolved through rather than one it merely could have.
     $matchedKey = null;

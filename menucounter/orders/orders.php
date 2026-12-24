@@ -949,7 +949,9 @@ function renderDetail(order) {
     cats[item.category].push(item);
   });
 
-  const catOrder = ['DAIRY','FROZEN ITEMS','SPECIALS','DRY GOODS','PRODUCE','OTHER ITEMS'];
+  // The order form's category order (Admin -> Categories); any other name an
+  // item carries follows after it.
+  const catOrder = <?= json_encode(menuCategories($db), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;
   const sortedCats = [...new Set([...catOrder, ...Object.keys(cats)])].filter(c => cats[c]);
 
   panel.innerHTML = `

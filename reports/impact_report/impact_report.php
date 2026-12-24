@@ -127,6 +127,50 @@ $channelColor = [
     'OrderAhead' => '#C7902B',
 ];
 
+// ── Order Type filter ─────────────────────────────────────────────────────
+// The same multi-select as the Orders Listing and Usage reports: Pantry,
+// Delivery, OrderAhead and each current event type (Settings → Manage Events).
+// Nothing ticked means no filter. Unlike the four channels above, the filter
+// keeps event types apart, so one event can be reported on by itself; the
+// charts still roll whatever passes the filter into the four channels.
+$eventTypesAll = eventTypes();
+$allOrderTypes = array_merge(['Pantry', 'Delivery', 'OrderAhead'], $eventTypesAll);
+$rawSelected   = $_GET['order_types'] ?? [];
+if (!is_array($rawSelected)) $rawSelected = [];
+$selectedTypes = array_values(array_intersect($allOrderTypes, $rawSelected));
+
+// Each order's type from its note prefix, built exactly as usage_report.php
+// builds it. Event types come from the eventTypes() whitelist, quote-escaped
+// anyway; an EVENT note of a removed type is a generic 'Event', which no
+// checkbox selects.
+$orderTypeCase = "CASE"
+    . " WHEN o.note LIKE 'DELIVERY %'    THEN 'Delivery'"
+    . " WHEN o.note LIKE 'ORDER AHEAD %' THEN 'OrderAhead'";
+foreach ($eventTypesAll as $t) {
+    $safe = str_replace("'", "''", $t);
+    $orderTypeCase .= " WHEN o.note LIKE 'EVENT · {$safe} · %' THEN '{$safe}'";
+}
+$orderTypeCase .= " WHEN o.note LIKE 'EVENT %' THEN 'Event' ELSE 'Pantry' END";
+
+// Appended to every openpantry query over orders/scans. Queries that read
+// scans alone join orders only while a filter is on, so the unfiltered report
+// is exactly what it was before the filter existed.
+$typeSql    = '';
+$typeParams = [];
+$typeJoin   = '';
+if ($selectedTypes) {
+    $ph = [];
+    foreach ($selectedTypes as $i => $v) { $ph[] = ":ot$i"; $typeParams[":ot$i"] = $v; }
+    $typeSql  = " AND ($orderTypeCase) IN (" . implode(',', $ph) . ")";
+    $typeJoin = ' JOIN orders o ON o.id = s.order_id';
+}
+
+// Counter requests (picklist.db) are made at the pantry counter during an
+// in-person visit, and carry no order type of their own. They count as
+// Pantry: included when the filter is off or Pantry is ticked, and left out
+// otherwise — a Delivery-only report has no counter requests in it.
+$includeCounter = !$selectedTypes || in_array('Pantry', $selectedTypes, true);
+
 // ── Fresh / frozen protein items ──────────────────────────────────────────
 // The pantry hands out meat and fish that is scanned by the piece but is
 // nowhere near the ~1 lb an average packaged item weighs, so rolling it into
@@ -314,11 +358,11 @@ $orderSql = "
         COUNT(s.id)                                                     AS scans
     FROM orders o
     JOIN scans s ON s.order_id = o.id
-    WHERE o.started_at >= :rs AND o.started_at <= :re
+    WHERE o.started_at >= :rs AND o.started_at <= :re$typeSql
     GROUP BY o.id
 ";
 $stmt = $db->prepare($orderSql);
-$stmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd]);
+$stmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
 $orderRows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
 $totOrders   = count($orderRows);
@@ -443,9 +487,9 @@ foreach ($orderRows as $r) {
 $dayStmt = $db->prepare(
     "SELECT COUNT(DISTINCT date(s.scanned_at)) AS days,
             COUNT(DISTINCT s.generic_name)     AS items
-     FROM scans s WHERE s.scanned_at >= :rs AND s.scanned_at <= :re"
+     FROM scans s$typeJoin WHERE s.scanned_at >= :rs AND s.scanned_at <= :re$typeSql"
 );
-$dayStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd]);
+$dayStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
 $dayRow      = $dayStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 $serviceDays = (int)($dayRow['days']  ?? 0);
 $distinctItems = (int)($dayRow['items'] ?? 0);
@@ -506,13 +550,13 @@ $topSql = "
         SUM(CASE WHEN s.kind = 'produce' THEN 0 ELSE s.quantity END)      AS each_qty,
         SUM(CASE WHEN s.kind = 'produce' THEN COALESCE(s.weight_lbs, 0)
                  ELSE 0 END)                                              AS lbs
-    FROM scans s
+    FROM scans s$typeJoin
     LEFT JOIN produce_lookup pl ON pl.code = s.barcode
-    WHERE s.scanned_at >= :rs AND s.scanned_at <= :re
+    WHERE s.scanned_at >= :rs AND s.scanned_at <= :re$typeSql
     GROUP BY s.generic_name
 ";
 $topStmt = $db->prepare($topSql);
-$topStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd]);
+$topStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
 $topRows = [];
 foreach ($topStmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
     $name = (string)$r['generic_name'];
@@ -629,10 +673,20 @@ $protN = array_slice($protN, 0, 15);
 // they count at a quarter: four sticks make one package of butter. Plain
 // Butter is scanned from a store package's own UPC and already counts as one.
 //
+// Milk is counted in gallons, not cartons: every milk whose name carries a size
+// (gallons, half gallons, quarts, pints) shares one Milk bar, each carton
+// counted at its size in gallons, so 4 quarts make 1. Plant milks are not milk
+// here (as on the plate), and a milk with no size in its name (Milk
+// Lactose-Free, Canned Milk, Nonfat Dry Milk) keeps its own row: there is
+// nothing to convert it by.
+//
 // The Unidentified placeholder is left off: it is many different unnamed
 // products under one name, so its bar says nothing about what was handed out
 // (and would top the chart). Its items still count in the totals elsewhere.
 $pkgTenthRe   = '/\braisins\b|\bdried cranberr(?:y|ies)\b/i';   // not Raisin Bran
+$pkgMilkRe     = '/\bmilk\b/i';
+$pkgPlantMilkRe = '/\b(?:almond|oat|rice|coconut|cashew|soy) milk\b/i';
+$pkgMilkGroup  = 'Milk (gallons)';
 $pkgAsPastaRe  = '/\b(?:mac|macaroni|shells) (?:and|&) cheese\b/i';
 $pkgAsButterRe = '/^\s*butter(?:\s+(?:salted|unsalted|plant[- ]?based))?\s*$/i';
 $pkgStickRe    = '/^\s*butter\s+(?:salted|unsalted|plant[- ]?based)\s*$/i';
@@ -640,12 +694,18 @@ $pkgGroups = [];
 foreach ($topRows as $r) {
     if ($r['category'] !== 'packaged' || $r['each'] <= 0) continue;
     if ($r['name'] === UNIDENTIFIED_NAME) continue;
-    $g = preg_match($pkgAsPastaRe, $r['name']) ? 'Pasta'
-       : (preg_match($pkgAsButterRe, $r['name']) ? 'Butter' : $r['name']);
+    $gal = (preg_match($pkgMilkRe, $r['name']) && !preg_match($pkgPlantMilkRe, $r['name']))
+         ? opVolumeGallons($r['name']) : 0.0;
+    $g = $gal > 0 ? $pkgMilkGroup
+       : (preg_match($pkgAsPastaRe, $r['name']) ? 'Pasta'
+       : (preg_match($pkgAsButterRe, $r['name']) ? 'Butter' : $r['name']));
     if (!isset($pkgGroups[$g])) {
-        $pkgGroups[$g] = ['name' => $g, 'count' => 0.0, 'each' => 0, 'est_lbs' => 0.0, 'items' => [], 'note' => ''];
+        $pkgGroups[$g] = ['name' => $g, 'count' => 0.0, 'each' => 0, 'est_lbs' => 0.0, 'items' => [], 'note' => '',
+                          'unit' => $gal > 0 ? 'gallon' : 'item'];
     }
-    if (preg_match($pkgTenthRe, $r['name'])) {
+    if ($gal > 0) {
+        $factor = $gal; $pkgGroups[$g]['note'] = 'half gallons, quarts and pints combined into gallons';
+    } elseif (preg_match($pkgTenthRe, $r['name'])) {
         $factor = 0.1;  $pkgGroups[$g]['note'] = 'counted at a tenth';
     } elseif (preg_match($pkgStickRe, $r['name'])) {
         $factor = 0.25; $pkgGroups[$g]['note'] = 'sticks counted as packages of four';
@@ -736,8 +796,9 @@ $clientPeople = (int)($clientRow['adults'] ?? 0) + (int)($clientRow['children'] 
 
 // ── picklist.db: counter requests and how much of them got filled ─────────
 // Optional section: a site running FoodScan without PantryPrep has no
-// picklist.db, and picklistDB() returns null rather than fataling.
-$pdb = picklistDB();
+// picklist.db, and picklistDB() returns null rather than fataling. An Order
+// Type filter without Pantry leaves it out the same way (see $includeCounter).
+$pdb = $includeCounter ? picklistDB() : null;
 $hasPicklist = false;
 $reqOrders = 0; $reqHouseholds = 0; $reqAdults = 0; $reqKids = 0;
 $reqUnits = 0; $reqFilled = 0;
@@ -923,6 +984,11 @@ $mpGroupOf = function (string $name) use ($mpRules, $produceNames): string {
 // name is weighed from it at 8.6 lb a gallon rather than booked at the
 // packaged-item guess. 0 when the name carries no size.
 function opMpVolumeLb(string $name): float {
+    return opVolumeGallons($name) * 8.6;
+}
+// The size a generic name carries, in gallons ("1/2 Gallon" 0.5, "1 Quart"
+// 0.25, "1 Pint" 0.125). 0 when the name carries no size.
+function opVolumeGallons(string $name): float {
     if (!preg_match('/(\d+(?:\.\d+)?(?:\s*\/\s*\d+)?|half)\s*-?\s*(gal(?:lon)?s?|quarts?|qts?|pints?|pts?)\b/i', $name, $m)) return 0.0;
     $n = strtolower($m[1]);
     if ($n === 'half') {
@@ -934,7 +1000,7 @@ function opMpVolumeLb(string $name): float {
         $qty = (float)$n;
     }
     $u = strtolower($m[2])[0];
-    return $qty * ($u === 'g' ? 1.0 : ($u === 'q' ? 0.25 : 0.125)) * 8.6;
+    return $qty * ($u === 'g' ? 1.0 : ($u === 'q' ? 0.25 : 0.125));
 }
 // Pounds for one counted unit, by the same rules as the rest of the page: an
 // Avg Wt from Inventory wins, then (for dairy) the size in the name, and only
@@ -947,53 +1013,15 @@ $mpLbEach = function (string $name, string $group) use ($lbEach, $lbPerItem): fl
     }
     return $lbPerItem;
 };
-// Matching key between a counter item and a generic name: "Milk (Lactose-
-// Free)" on the counter form is "Milk Lactose-Free" at the scanner.
-function opMpKey(string $s): string {
-    return trim((string)preg_replace('/[^a-z0-9]+/', ' ', strtolower($s)));
-}
-
-// ── The counter's half of the order ──
+// ── The average order: scanned baskets only ──
 // Items on the PantryPrep counter form (eggs, cheese, butter, frozen meat,
-// canned tuna, kids' snacks…) are recorded twice: once as a request at the
-// counter and again when the bag is scanned at checkout. The counter record is
-// the one kept. It is the complete one — the counter logs every visit, while
-// the scanner runs only on some days and at some stations — so for this card
-// the two records are not merged order by order (nothing links them) but
-// averaged separately and added: the average scanned basket with counter items
-// set aside, plus the average counter request, filled units only.
-//
-// A scanned name is a counter item when it matches a counter item requested in
-// the period, by the same rule the delivery menu uses (delivery/db.php): the
-// item's name, or "<name> <size>" for a sized item (Butter Salted). An item the
-// counter did not hand out in the period keeps its scans.
-//
-// Both halves are read one order at a time, so each order's pounds per group
-// are on hand for the spread around the average as well as the average.
-$mpUseCounter  = false;
-$mpCounterRows = [];
-if ($hasPicklist && $reqOrders > 0) {
-    try {
-        $q = $pdb->prepare("
-            SELECT oi.order_id                          AS oid,
-                   COALESCE(ci.item_name, oi.item_name) AS item_name,
-                   COALESCE(oi.item_detail, '')         AS detail,
-                   COALESCE(SUM(oi.completed), 0)       AS filled
-            FROM order_items oi
-            JOIN orders o ON o.id = oi.order_id
-            LEFT JOIN config_items ci ON ci.id = oi.config_item_id
-            WHERE DATE(o.created_at) BETWEEN :ds AND :de
-            GROUP BY 1, 2, 3
-        ");
-        $q->execute([':ds' => $dateStart, ':de' => $dateEnd]);
-        $mpCounterRows = $q->fetchAll(PDO::FETCH_ASSOC);
-        $mpUseCounter  = true;
-    } catch (\PDOException $e) {
-        $mpCounterRows = [];
-    }
-}
-// The same orders the rest of the page counts in $totOrders: started in the
-// period, with at least one scan.
+// canned tuna, kids' snacks…) are scanned at checkout like everything else, so
+// the scans already carry them. The counter's own record of those items
+// (picklist.db order_items) is deliberately not read here: adding it would
+// count the same food twice. The card is the average scanned basket, the same
+// orders the rest of the page counts in $totOrders: started in the period,
+// with at least one scan. Each order's pounds per group are kept, for the
+// spread around the average as well as the average.
 $q = $db->prepare("
     SELECT s.order_id                                                        AS oid,
            s.generic_name                                                    AS name,
@@ -1002,41 +1030,29 @@ $q = $db->prepare("
            SUM(CASE WHEN s.kind = 'produce' THEN 0 ELSE s.quantity END)      AS each_qty
     FROM orders o
     JOIN scans s ON s.order_id = o.id
-    WHERE o.started_at >= :rs AND o.started_at <= :re
+    WHERE o.started_at >= :rs AND o.started_at <= :re$typeSql
     GROUP BY s.order_id, s.generic_name
 ");
-$q->execute([':rs' => $rangeStart, ':re' => $rangeEnd]);
+$q->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
 $mpScanRows = $q->fetchAll(PDO::FETCH_ASSOC);
 
-// Generic names by matching key, so a counter row picks up the scanned item's
-// own Avg Wt and food group.
-$mpNameByKey = [];
-foreach (array_merge(array_keys($lbEach), array_column($mpScanRows, 'name')) as $n) {
-    $mpNameByKey[opMpKey((string)$n)] = (string)$n;
-}
-$mpClaimed = [];   // matching keys the counter speaks for
-foreach ($mpCounterRows as $r) {
-    $item = trim((string)$r['item_name']);
-    $mpClaimed[opMpKey($item)] = true;
-    if (trim((string)$r['detail']) !== '') $mpClaimed[opMpKey($item . ' ' . trim((string)$r['detail']))] = true;
-}
 $mpLb    = array_fill_keys(array_merge(array_keys($mpPlate), ['dairy'], array_keys($mpOff)), 0.0);
-$mpItems = [];      // group => [label => ['lb' => per order, 'counter' => bool]]
-$mpOrd   = ['scan' => [], 'counter' => []];   // source => order id => group => lb
+$mpItems = [];      // group => [label => ['lb' => per order]]
+$mpOrd   = [];      // order id => group => lb
 // Adds one item's pounds on one order: to that order's group total, and — as
-// its share of the source's average — to the card's average and item list.
-// Fruit and vegetables also total as 'produce', the guideline's single figure,
-// and everything on the plate or in the cup as 'total'.
-$mpAdd = function (string $src, $oid, string $group, string $label, float $lb, int $n)
+// its share of the average — to the card's average and item list. Fruit and
+// vegetables also total as 'produce', the guideline's single figure, and
+// everything on the plate or in the cup as 'total'.
+$mpAdd = function ($oid, string $group, string $label, float $lb, int $n)
          use (&$mpLb, &$mpItems, &$mpOrd, $mpPlate) {
     if ($lb <= 0) return;
     $mpLb[$group] += $lb / $n;
-    if (!isset($mpItems[$group][$label])) $mpItems[$group][$label] = ['lb' => 0.0, 'counter' => $src === 'counter'];
+    if (!isset($mpItems[$group][$label])) $mpItems[$group][$label] = ['lb' => 0.0];
     $mpItems[$group][$label]['lb'] += $lb / $n;
     $keys = [$group];
     if ($group === 'fruits' || $group === 'vegetables') $keys[] = 'produce';
     if (isset($mpPlate[$group]) || $group === 'dairy') $keys[] = 'total';
-    foreach ($keys as $k) $mpOrd[$src][$oid][$k] = ($mpOrd[$src][$oid][$k] ?? 0.0) + $lb;
+    foreach ($keys as $k) $mpOrd[$oid][$k] = ($mpOrd[$oid][$k] ?? 0.0) + $lb;
 };
 // Classification is by name, so each name is sorted once however many orders
 // carry it.
@@ -1044,43 +1060,21 @@ $mpGroupCache = [];
 $mpGroupOfC = function (string $name) use (&$mpGroupCache, $mpGroupOf): string {
     return $mpGroupCache[$name] ?? ($mpGroupCache[$name] = $mpGroupOf($name));
 };
-if ($mpUseCounter) {
-    foreach ($mpCounterRows as $r) {
-        $filled = (int)$r['filled'];
-        if ($filled <= 0) continue;
-        $item   = trim((string)$r['item_name']);
-        $detail = trim((string)$r['detail']);
-        $full   = $detail !== '' ? $item . ' ' . $detail : $item;
-        $name   = $mpNameByKey[opMpKey($full)] ?? $mpNameByKey[opMpKey($item)] ?? $full;
-        $group  = $mpGroupOfC($name);
-        if ($group === 'nonfood') continue;
-        $mpAdd('counter', $r['oid'], $group, $name, $filled * $mpLbEach($name, $group), $reqOrders);
-    }
-}
-$mpDupScans   = 0;   // checkout scans of counter items, set aside
 $mpNoWtPieces = 0;   // produce sold by the piece with no Avg Wt, at $lbPerItem
 if ($totOrders > 0) {
     foreach ($mpScanRows as $r) {
-        $name = (string)$r['name'];
-        $each = (int)$r['each_qty'];
-        if ($mpUseCounter && isset($mpClaimed[opMpKey($name)])) {
-            $mpDupScans += $each;
-            continue;
-        }
+        $name  = (string)$r['name'];
+        $each  = (int)$r['each_qty'];
         $group = $mpGroupOfC($name);
         if ($group === 'nonfood') continue;
         if (isset($produceNames[$name]) && !isset($lbEach[$name])) $mpNoWtPieces += $each;
-        $mpAdd('scan', $r['oid'], $group, $name, (float)$r['lbs'] + $each * $mpLbEach($name, $group), $totOrders);
+        $mpAdd($r['oid'], $group, $name, (float)$r['lbs'] + $each * $mpLbEach($name, $group), $totOrders);
     }
 }
 
-// Spread around the average, in pounds per order. The sample variance of each
-// source is taken over ALL its orders — one that carried none of a group is a
-// real zero, not a missing value — and the average order's variance is the
-// two added, since its two halves come from different orders that cannot be
-// paired. That treats them as independent; larger households take more at
-// both, so for protein and dairy (the groups the counter carries) the true
-// spread is, if anything, somewhat wider.
+// Spread around the average, in pounds per order: the sample variance taken
+// over ALL orders — one that carried none of a group is a real zero, not a
+// missing value.
 function opMpVariance(array $perOrder, int $n, string $g): float {
     if ($n < 2) return 0.0;
     $s = $s2 = 0.0;
@@ -1093,9 +1087,7 @@ function opMpVariance(array $perOrder, int $n, string $g): float {
 }
 $mpSd = [];
 foreach (['fruits', 'vegetables', 'produce', 'grains', 'protein', 'snacks', 'dairy', 'total'] as $g) {
-    $v = opMpVariance($mpOrd['scan'], $totOrders, $g);
-    if ($mpUseCounter) $v += opMpVariance($mpOrd['counter'], $reqOrders, $g);
-    $mpSd[$g] = sqrt($v);
+    $mpSd[$g] = sqrt(opMpVariance($mpOrd, $totOrders, $g));
 }
 $mpOrd = null;   // per-order detail is only needed for the spread
 $mpPlateLb = 0.0;
@@ -1194,8 +1186,7 @@ $mpPts = [];
 foreach ($mpPtsPerEq as $g => $k) $mpPts[$g] = $mpEq[$g] * $k;
 $mpPlatePts = 0.0;
 foreach ($mpPlate as $g => $label) $mpPlatePts += $mpPts[$g];
-// A plate needs the scanned half of the order: with counter requests alone it
-// would be nothing but eggs, cheese and frozen meat.
+// A plate needs scanned orders: it is built from them alone.
 $hasMyPlate = $totOrders > 0 && $mpPlatePts > 0;
 
 // Whole-number shares that still add to 100, by largest remainder, so the
@@ -1942,8 +1933,22 @@ renderNav('impact');
   .cart-days .sub { font-size:.8rem; color:#666; margin-top:4px; }
   table.kcal-table th, table.kcal-table td { padding:6px 8px; font-size:.84rem; }
   table.kcal-table th { font-size:.7rem; }
-  .mp-tag { font-size:.62rem; font-weight:700; text-transform:uppercase; color:#fff; background:#2F6FA1;
-            border-radius:3px; padding:0 4px; margin-left:4px; vertical-align:1px; }
+  /* Order-type multi-select, styled as on the Orders Listing and Usage reports. */
+  .order-type-box {
+    flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px 14px;
+    align-items: center; padding: 8px 12px; background: #fff;
+    border: 1px solid var(--border); border-radius: 6px;
+  }
+  .order-type-box > .lbl {
+    font-size: .75rem; font-weight: 700; color: var(--brown);
+    text-transform: uppercase; letter-spacing: .5px; margin-right: 6px;
+  }
+  .order-type-box label {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: .9rem; text-transform: none; cursor: pointer;
+    margin: 0; font-weight: 600;
+  }
+  .order-type-box input { width: auto; margin: 0; }
   @media print {
     .site-header, nav.subnav, .filter-card, .btn, form { display:none; }
     .impact-hero { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
@@ -1982,6 +1987,20 @@ renderNav('impact');
         </div>
       </div>
       <div class="row" style="margin-top:14px;">
+        <div class="order-type-box" role="group" aria-label="Order Type">
+          <span class="lbl">Order Type:</span>
+          <?php foreach ($allOrderTypes as $t):
+            $checked = in_array($t, $selectedTypes, true);
+          ?>
+            <label>
+              <input type="checkbox" name="order_types[]"
+                     value="<?= htmlspecialchars($t) ?>"<?= $checked ? ' checked' : '' ?>>
+              <?= htmlspecialchars($t) ?>
+            </label>
+          <?php endforeach; ?>
+        </div>
+      </div>
+      <div class="row" style="margin-top:14px;">
         <button type="submit" class="btn btn-primary" style="flex:0 0 170px;">📊 Run Report</button>
         <a href="?reset=1" class="btn btn-secondary" style="flex:0 0 100px; text-align:center; text-decoration:none;">↺ Reset</a>
         <?php if ($hasData): ?>
@@ -1994,7 +2013,8 @@ renderNav('impact');
   <?php if (!$hasData): ?>
     <div class="card"><div class="no-data">No food distribution or counter requests recorded between
       <?= htmlspecialchars(date('M j, Y', strtotime($dateStart))) ?> and
-      <?= htmlspecialchars(date('M j, Y', strtotime($dateEnd))) ?>.</div></div>
+      <?= htmlspecialchars(date('M j, Y', strtotime($dateEnd))) ?><?php if ($selectedTypes): ?>
+      for <?= htmlspecialchars(implode(', ', $selectedTypes)) ?><?php endif; ?>.</div></div>
   <?php else: ?>
 
   <div class="impact-hero">
@@ -2003,6 +2023,9 @@ renderNav('impact');
       <?= htmlspecialchars(date('F j, Y', strtotime($dateStart))) ?> &ndash;
       <?= htmlspecialchars(date('F j, Y', strtotime($dateEnd))) ?>
       &nbsp;·&nbsp; <?= opN($serviceDays) ?> days of service
+      <?php if ($selectedTypes): ?>
+        &nbsp;·&nbsp; <?= htmlspecialchars(implode(', ', $selectedTypes)) ?> only
+      <?php endif; ?>
     </div>
     <div class="hero-grid">
       <div class="hero-stat">
@@ -2142,7 +2165,8 @@ renderNav('impact');
     <p class="lede" style="margin-bottom:10px;">
       Canned and packaged goods only, ranked by count. Raisins and dried cranberries
       count at a tenth of the boxes scanned, mac and cheese is counted as pasta,
-      butter handed out by the stick counts as one package per four sticks, and
+      butter handed out by the stick counts as one package per four sticks, milk is
+      shown in gallons (half gallons, quarts and pints combined), and
       items still named Unidentified are left out.
     </p>
     <?php if ($topPackaged): ?>
@@ -2302,11 +2326,6 @@ renderNav('impact');
           <?= implode(count($mpOffParts) > 2 ? ', ' : ' ', $mpOffParts) ?>.
         <?php endif; ?>
         Non-food items &mdash; pet food, diapers, household goods &mdash; are left out entirely.
-        <?php if ($mpUseCounter): ?>
-          Counter items come from the PantryPrep counter's own record of
-          <?= opN($reqOrders) ?> requests, so their <?= opN($mpDupScans) ?> checkout
-          scans are set aside rather than counted twice.
-        <?php endif; ?>
         <?php if ($mpNoWtPieces > 0): ?>
           <?= opN($mpNoWtPieces) ?> pieces of produce sold by the piece have no
           <strong>Avg Wt (lb ea)</strong> on the Inventory page yet and count at
@@ -2328,7 +2347,7 @@ renderNav('impact');
             <h4><span><?= $label ?></span><span><?= opN($mpLb[$g], 1) ?> lb</span></h4>
             <ul>
               <?php foreach ($shown as $n => $it): ?>
-              <li><span><?= htmlspecialchars($n) ?><?= $it['counter'] ? '<span class="mp-tag">counter</span>' : '' ?></span>
+              <li><span><?= htmlspecialchars($n) ?></span>
                   <span><?= opN($it['lb'], $it['lb'] < 1 ? 2 : 1) ?></span></li>
               <?php endforeach; ?>
               <?php if (count($list) > count($shown)): ?>
@@ -2342,8 +2361,8 @@ renderNav('impact');
           the Methodology card for the rules.</p>
       </details>
     <?php elseif ($totOrders === 0): ?>
-      <div class="no-data">No scanned orders in this period. The plate needs the scanned
-        half of the order &mdash; counter requests alone are only the counter's items.</div>
+      <div class="no-data">No scanned orders in this period. The plate is built from
+        scanned orders only.</div>
     <?php else: ?>
       <div class="no-data">None of the food scanned in this period falls into one of the plate's food groups.</div>
     <?php endif; ?>
@@ -2785,11 +2804,10 @@ renderNav('impact');
         Avg Wt when sold by the piece; milk from the size in its generic name at 8.6 lb a
         gallon; everything else at its Avg Wt, or
         <?= htmlspecialchars((string)$lbPerItem) ?> lb each with none on record. The
-        average order is the average scanned basket (<?= opN($totOrders) ?> orders, counter items
-        set aside) plus the average counter request<?= $mpUseCounter
-          ? ' (' . opN($reqOrders) . ' requests, filled units only)' : '' ?>. The two are
-        averaged separately because the counter records every visit and the scanner only
-        some. Items are sorted into groups by name. Anything named as a snack food or a
+        average order is the average scanned basket (<?= opN($totOrders) ?> orders). Items
+        from the PantryPrep counter are scanned at checkout with the rest of the bag, so
+        they are counted from those scans; the counter's own request records are not added
+        on top, which would count them twice. Items are sorted into groups by name. Anything named as a snack food or a
         sweet &mdash; snacks, chips, crackers, pretzels, popcorn, cookies, cakes, brownies,
         pastries, donuts, muffins, pies, candy, chocolate, pudding and the like &mdash; goes on
         the dessert plate first, whatever else its name says. The rest follow the standard
@@ -2797,11 +2815,7 @@ renderNav('impact');
         almond and oat milk are not dairy, and eggs, beans and nuts are protein; soups and
         other mixed dishes are left off the plate because their pounds can't be split
         between groups. The standard deviation is taken across orders, counting an order
-        with none of a group as zero; since a scanned basket can't be paired with its
-        counter request, the spread of each is measured separately and the two combined
-        as though independent. Larger households take more at both, so for protein and
-        dairy, the groups the counter carries, the true spread is if anything a little
-        wider. A spread is called tightly clustered when the standard deviation is under
+        with none of a group as zero. A spread is called tightly clustered when the standard deviation is under
         half the average, moderately spread up to the average itself, and widely spread
         beyond it.</li>
       <li><strong>Days of food is a calorie estimate.</strong> Daily calorie needs come from
@@ -3075,6 +3089,7 @@ renderNav('impact');
             'lbs'   => round($r['est_lbs'], 1),
             'items' => $r['items'],
             'note'  => $r['note'],
+            'unit'  => $r['unit'],
         ];
     }, $topPackaged)) ?>;
     if (pkg.length) new Chart(document.getElementById('packagedChart'), {
@@ -3094,7 +3109,7 @@ renderNav('impact');
           legend:{ display:false },
           tooltip:{ callbacks:{ label: function (c) {
             var r = pkg[c.dataIndex];
-            var s = r.value + (r.value === 1 ? ' item' : ' items');
+            var s = r.value + ' ' + r.unit + (r.value === 1 ? '' : 's');
             if (r.note) s += ' (' + r.each + ' scanned, ' + r.note + ')';
             return s + ' (' + r.lbs + ' est. lb)';
           }, afterLabel: function (c) {

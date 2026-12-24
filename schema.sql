@@ -168,15 +168,17 @@ CREATE TABLE IF NOT EXISTS produce_lookup (
 
 -- Manual inventory snapshot. One row per generic_name; updated on the
 -- inventory page. Used as "Latest Inventory Count" in the report formula.
--- `deliverable` (default 1) controls visibility on the PantryPrep counter
--- order form (foodscan/pantryprep/index.php). Uncheck to keep an item in
--- the foodscan inventory + delivery menu but hide it from in-pantry orders.
+-- `deliverable` (default 0) lets an item reach the delivery menu, once it
+-- also has an order-form item of the same name with a category (PantryPrep
+-- Admin -> Manage Items). Ticking it on the Inventory page adds that item,
+-- On unticked, when there is none. Installs that pre-date the column keep
+-- their rows at 1 (migrateAddInventoryDeliverable in db.php).
 CREATE TABLE IF NOT EXISTS inventory (
     generic_name        TEXT PRIMARY KEY,
     count               REAL NOT NULL DEFAULT 0,
     unit                TEXT NOT NULL DEFAULT 'each',   -- 'each' | 'lb'
     updated_at          TEXT NOT NULL,
-    deliverable         INTEGER NOT NULL DEFAULT 1,    -- 1 = show on pantryprep order form
+    deliverable         INTEGER NOT NULL DEFAULT 0,    -- 1 = may be offered on the delivery menu
     -- Lifetime amounts (in `unit`) added to this item through the Restock
     -- page, split by source. Drives the Purchased % column on inventory.php
     -- (purchased / (purchased + donated)). The Restock page increments one
@@ -228,6 +230,11 @@ CREATE TABLE IF NOT EXISTS alerts (
     -- script (cron_reorder_alerts.php). Toggled from the Order Report's
     -- Reorder Alerts table. 0 = on-page banner only, no email.
     email_enabled   INTEGER NOT NULL DEFAULT 0,
+    -- Days of stock at which the email goes out: the cron script sends it once
+    -- the item is down to this many days (rounded, as the email prints it).
+    -- Independent of lead_time_days, which only drives the on-page banner and
+    -- the item's par window. Set from the Reorder Alerts table.
+    email_days      INTEGER NOT NULL DEFAULT 2,
     -- Last time this alert was emailed; used by the cron script to avoid
     -- re-sending the same reminder more than once per OP_ALERT_EMAIL_MIN_HOURS.
     last_triggered  TEXT
@@ -265,8 +272,10 @@ CREATE TABLE IF NOT EXISTS delivery_clients (
     address       TEXT    NOT NULL DEFAULT '',
     city          TEXT    NOT NULL DEFAULT '',
     phone         TEXT    NOT NULL DEFAULT '',
-    volunteer     TEXT    NOT NULL DEFAULT '',   -- volunteer assigned to call this client
+    volunteer     TEXT    NOT NULL DEFAULT '',   -- legacy plaintext name, always '' now (see volunteer_id)
+    volunteer_id  INTEGER,                       -- delivery_volunteers.id assigned to call this client; NULL = none
     enabled       INTEGER NOT NULL DEFAULT 1,   -- 0 = skip in delivery rotation
+    orderahead    INTEGER NOT NULL DEFAULT 0,   -- 1 = OrderAhead: never in the rotation ("Ignored")
     delivered_at  TEXT,                          -- set when a list is printed; NULL = pending
     sort_order    INTEGER NOT NULL DEFAULT 0,
     created_at    TEXT    NOT NULL
@@ -274,6 +283,16 @@ CREATE TABLE IF NOT EXISTS delivery_clients (
 
 CREATE INDEX IF NOT EXISTS idx_delivery_clients_rotation
     ON delivery_clients(enabled, delivered_at, sort_order);
+
+-- Volunteers a delivery client can be assigned to (client.php's Volunteers
+-- card and its required Volunteer dropdown). `name` is encrypted at rest like
+-- the client PII fields. Deleting a volunteer also clears volunteer_id on
+-- their clients (client.php), so no client points at a missing row.
+CREATE TABLE IF NOT EXISTS delivery_volunteers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT    NOT NULL,
+    created_at  TEXT    NOT NULL
+);
 
 -- Per-IP progressive throttle for the admin login (see ratelimit.php, which
 -- also creates this on demand so the PantryPrep admin panel works before the
@@ -287,4 +306,20 @@ CREATE TABLE IF NOT EXISTS login_throttle (
     otp_expires  INTEGER NOT NULL DEFAULT 0,   -- unix seconds
     otp_tries    INTEGER NOT NULL DEFAULT 0,   -- wrong entries against this code
     otp_sent_at  INTEGER NOT NULL DEFAULT 0    -- unix seconds (resend pacing)
+);
+
+-- OrderAhead name mappings. A Distribution Report's ItemName that doesn't
+-- exactly match an inventory generic_name (case-insensitive) blocks the import
+-- until staff map it on the OrderAhead page; the choice is saved here and
+-- reused by every later upload. generic_name NULL means "ignore this item —
+-- don't deduct anything for it" (OrderAhead items inventory doesn't track).
+-- A mapping whose generic_name no longer has an inventory row is treated as
+-- unmapped, so staff are simply asked again. Deduplicate and Lookup Admin
+-- re-point these rows when they merge or rename an inventory item.
+CREATE TABLE IF NOT EXISTS orderahead_map (
+    csv_name_lc   TEXT PRIMARY KEY,   -- trimmed, lowercased ItemName (the lookup key)
+    csv_name      TEXT NOT NULL,      -- ItemName as last uploaded, for display
+    generic_name  TEXT,               -- inventory item to deduct; NULL = ignore
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
 );

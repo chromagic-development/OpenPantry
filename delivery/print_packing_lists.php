@@ -1,8 +1,12 @@
 <?php
 // Printable per-client Packing & Delivery Lists for the current rotation.
-// One page per delivered client in the selected group; each page shows the
-// client's contact info, group, household, and the items + quantities
-// recorded against their most recent delivery order.
+// One list per delivered client in the selected group, showing the client's
+// contact info, group, household, and the items + quantities recorded against
+// their most recent delivery order. Items always print at 12pt, so the type
+// stays large enough for most readers: a list that won't fit one page runs on
+// over as many pages as it needs ("Page 2 of 3") rather than shrinking. The
+// administrator's split ("Add Split" on index.php) starts a new page at its
+// category here too, as on the Delivery Order Form.
 //
 // Filter: ?group=K-1|K-2|E-1|E-2|all (default: all)
 // Scope:  enabled clients with delivered_at IS NOT NULL (i.e. processed
@@ -27,7 +31,7 @@ $groupFilter = in_array($group, $validGroups, true) ? $group : 'all';
 
 $sql = "SELECT id, name, adults, children, grp, address, city, phone
           FROM delivery_clients
-         WHERE enabled = 1 AND delivered_at IS NOT NULL";
+         WHERE enabled = 1 AND orderahead = 0 AND delivered_at IS NOT NULL";
 $params = [];
 if ($groupFilter !== 'all') { $sql .= " AND grp = ?"; $params[] = $groupFilter; }
 $sql .= " ORDER BY grp, sort_order, id";
@@ -45,6 +49,30 @@ $scanStmt = $db->prepare(
       WHERE order_id = ? ORDER BY kind DESC, generic_name"
 );
 
+// Each line is filed under its delivery-menu category, and the categories are
+// listed in the delivery category order (the administrator's drag-and-drop
+// order on the delivery menu) — the same order as the printed Delivery Order
+// Form. A name with no known category files under DRY GOODS, as on the menu.
+$categoryOf = deliveryCategoryByName($db, picklistDB());
+
+// Scan rows regrouped: categories in delivery order, names A-Z within each,
+// every row tagged with its category for the headings.
+function packingRowsByCategory(array $scans, array $categoryOf): array {
+    $byCat = [];
+    foreach ($scans as $s) {
+        $cat = $categoryOf[strtolower($s['generic_name'])] ?? 'DRY GOODS';
+        $s['category'] = $cat;
+        $byCat[$cat][] = $s;
+    }
+    $out = [];
+    foreach (deliveryCategoryOrder($byCat) as $cat) {
+        $rows = $byCat[$cat];
+        usort($rows, function ($a, $b) { return strcasecmp($a['generic_name'], $b['generic_name']); });
+        foreach ($rows as $r) $out[] = $r;
+    }
+    return $out;
+}
+
 $bundles = []; // each: ['client'=>..., 'order'=>..., 'scans'=>[...]]
 foreach ($clients as $c) {
     $orderStmt->execute(['DELIVERY · Client #' . (int)$c['id'] . ' · %']);
@@ -54,7 +82,7 @@ foreach ($clients as $c) {
     $bundles[] = [
         'client' => $c,
         'order'  => $order,
-        'scans'  => $scanStmt->fetchAll(),
+        'scans'  => packingRowsByCategory($scanStmt->fetchAll(), $categoryOf),
     ];
 }
 
@@ -77,13 +105,7 @@ function fmtAmount(array $s, array $lbPerEach): string {
     return (int)$s['quantity'] . ' each';
 }
 
-// The most item rows one column holds on a Letter sheet at full size. A longer
-// order prints in two columns (down the left, then the right), which keeps a
-// full menu's worth of items on one sheet without shrinking the type; past
-// about 48 items fitSheet() zooms the sheet down as well.
-const ONE_COLUMN_MAX = 24;
-
-$today = date('M j, Y');
+$sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.php), not today
 ?>
 <!doctype html>
 <html lang="en">
@@ -91,7 +113,7 @@ $today = date('M j, Y');
 <meta charset="utf-8">
 <link rel="icon" type="image/x-icon" href="../menucounter/favicon.ico">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
-<title>Packing &amp; Delivery Lists — <?= htmlspecialchars($groupFilter) ?> — <?= htmlspecialchars($today) ?></title>
+<title>Packing &amp; Delivery Lists — <?= htmlspecialchars($groupFilter) ?> — <?= htmlspecialchars($sheetDate) ?></title>
 <style>
   body { font-family: Arial, Helvetica, sans-serif; margin: 0; color: #000; background:#fff; }
   .controls {
@@ -106,34 +128,39 @@ $today = date('M j, Y');
      following the last list can't leave a trailing blank page. */
   .page, .label-page { break-before: page; page-break-before: always; }
   .controls + .page { break-before: auto; page-break-before: auto; }
-  /* Each list is one sheet of Letter, portrait. The sheet is laid out at the
+  /* Each sheet is Letter, portrait: a client's first page, then any
+     continuation pages paginate() adds after it. A sheet is laid out at the
      printable width (8.5in less the margins) on screen as well, so the preview
-     looks like the paper and fitSheet() measures exactly what will print. --z
-     is the zoom fitSheet() picks; the width grows by 1/zoom so a shrunken
-     sheet still spans the page, and the white "margin" drawn around it on
-     screen keeps its printed size. */
+     looks like the paper and paginate() measures exactly what will print. The
+     white "margin" drawn around it on screen is the printed margin. */
   @page { size: letter portrait; margin: 0.5in; }
   .page {
-    --z: 1; zoom: var(--z);
-    width: calc(7.5in / var(--z)); box-sizing: border-box;
+    width: 7.5in; box-sizing: border-box;
     margin: 0.7in auto; background: #fff;
-    box-shadow: 0 0 0 calc(0.5in / var(--z)) #fff,
-                0 0 0 calc(0.5in / var(--z) + 1px) #bbb;
+    box-shadow: 0 0 0 0.5in #fff, 0 0 0 calc(0.5in + 1px) #bbb;
   }
   @media screen { body { background: #e6e6e6; } }
-  /* Title, order badge and order barcode share one row, the badge centred
-     between the other two; the barcode is what the label station (label/)
-     scans to print this client's address label. */
+  /* Title, then the client's group (large, boxed) and address barcode at the
+     top right — the same head as the Delivery Order Form. The barcode is the
+     client's own (C12), which the label station (label/) scans to print this
+     client's address label. */
   .list-head { display: flex; align-items: flex-start; gap: 0.25in; }
-  .list-head .title { flex: 0 1 auto; min-width: 0; }
-  .list-head .barcode { flex: 0 0 auto; }
-  .order-badge {
-    flex: 0 0 auto; margin: 0 auto; border: 2px solid #000; padding: 6px 12px;
-    font-size: 12pt; font-weight: 800; font-family: 'Courier New', monospace;
-    letter-spacing: 1px;
-  }
+  .list-head .title { flex: 1 1 auto; min-width: 0; }
+<?= DELIVERY_CLIENT_BARCODE_CSS ?>
   h1 { margin: 0 0 4px 0; font-size: 18pt; }
+  /* "Page 1 of 3" … on a list of more than one page, on its own line under
+     the title (beside it, the title would break mid-name). */
+  .page-of { display: block; font-size: 13pt; white-space: nowrap; }
+  [hidden] { display: none !important; }
+  .page-cont .items-cols { margin-top: 6px; }
+  /* A continuation page leads with the client's name in the same bordered
+     box and "Name:" label as on page 1, so a loose sheet is easy to match to
+     its order; on a page that begins at the administrator's split the
+     subhead also says a second packer may start there. */
+  .client-info.cont-info { grid-template-columns: 1fr; margin: 0 0 8px; }
   .subhead { font-size: 10pt; color: #555; margin-bottom: 10px; }
+  .subhead .for-date { color: #000; font-weight: 700; } /* the date stands out from the gray notes */
+  .subhead .qty-note, .subhead .split-note { font-style: italic; }
   .client-info {
     border: 1px solid #444; border-radius: 6px; padding: 8px 12px;
     margin: 10px 0 14px; font-size: 11pt;
@@ -144,19 +171,29 @@ $today = date('M j, Y');
     letter-spacing: .5px; margin-right: 4px;
   }
   table.items { width: 100%; border-collapse: collapse; margin-top: 8px; }
-  /* A long order splits into two side-by-side tables (see ONE_COLUMN_MAX). */
+  /* A list that won't fit one page in one column runs in two side-by-side
+     columns (down the left, then the right, then on to the next page). */
   .items-cols { display: flex; align-items: flex-start; gap: 0.3in; }
   .items-cols table.items { flex: 1 1 0; min-width: 0; }
+  .items-cols.two table.items { flex: 0 0 calc(50% - 0.15in); }
   table.items th {
-    text-align: left; font-size: 9pt; text-transform: uppercase;
+    text-align: left; font-size: 9pt; text-transform: uppercase; white-space: nowrap;
     color: #555; border-bottom: 1px solid #000; padding: 4px 6px;
   }
   table.items td {
-    padding: 6px; border-bottom: 1px solid #ddd; font-size: 11pt; vertical-align: top;
+    padding: 6px; border-bottom: 1px solid #ddd; font-size: 12pt; vertical-align: top;
   }
   table.items td.cb { width: 22px; }
-  /* Wide enough for "38 each or 12.5 lb" on one line. */
-  table.items td.amt { width: 150px; font-weight: 700; white-space: nowrap; }
+  /* Category heading inside the items table; a column or page that continues
+     a category repeats its heading, marked "(continued)". */
+  table.items tr.cat-row td {
+    padding: 8px 6px 3px; border-bottom: 1.5px solid #000;
+    font-size: 11pt; font-weight: 800; text-transform: uppercase; letter-spacing: .5px;
+  }
+  table.items tr.cat-row .cont { font-weight: 400; text-transform: none; letter-spacing: 0; }
+  /* As wide as its widest amount ("38 each or 12.5 lb"), on one line; the
+     item name takes the rest and wraps. */
+  table.items td.amt { width: 1%; font-weight: 700; white-space: nowrap; }
   .cb-box {
     display:inline-block; width:14px; height:14px;
     border:1.5px solid #000; border-radius:2px; background:#fff;
@@ -247,21 +284,20 @@ $today = date('M j, Y');
     <div class="page">
       <div class="list-head">
         <div class="title">
-          <h1>Packing &amp; Delivery List</h1>
+          <h1>Packing &amp; Delivery List<span class="page-of" hidden>Page <span class="pg-no">1</span> of <span class="pg-total">1</span></span></h1>
           <div class="subhead">
-            <?= htmlspecialchars($today) ?> · Pack the items below for this client.
+            <span class="for-date">For <?= htmlspecialchars($sheetDate) ?></span> · Pack the items below for this client.
           </div>
         </div>
-        <div class="order-badge">ORDER #<?= (int)$order['id'] ?></div>
-        <?= code128Svg((string)(int)$order['id'], 1.6, 0.45) ?>
+        <div class="group-box"><?= htmlspecialchars($c['grp']) ?></div>
+        <?= deliveryClientBarcodeHtml((int)$c['id']) ?>
       </div>
 
       <div class="client-info">
         <div><span class="lbl">Name:</span><?= htmlspecialchars($c['name']) ?></div>
-        <div><span class="lbl">Group:</span><?= htmlspecialchars($c['grp']) ?></div>
+        <div><span class="lbl">Phone:</span><?= htmlspecialchars($c['phone']) ?></div>
         <div><span class="lbl">Address:</span><?= htmlspecialchars($c['address']) ?></div>
         <div><span class="lbl">City:</span><?= htmlspecialchars($c['city']) ?></div>
-        <div><span class="lbl">Phone:</span><?= htmlspecialchars($c['phone']) ?></div>
         <div><span class="lbl">Household:</span>
           <?= (int)$c['adults'] ?> adult<?= (int)$c['adults'] === 1 ? '' : 's' ?>,
           <?= (int)$c['children'] ?> child<?= (int)$c['children'] === 1 ? '' : 'ren' ?>
@@ -271,18 +307,22 @@ $today = date('M j, Y');
       <?php if (empty($scans)): ?>
         <div class="empty">This order has no items recorded.</div>
       <?php else:
-        $cols = count($scans) > ONE_COLUMN_MAX
-              ? array_chunk($scans, (int)ceil(count($scans) / 2))
-              : [$scans];
+        // Where the administrator's split starts a new page on this list.
+        $splitAt = deliverySplitStart(array_values(array_unique(array_column($scans, 'category'))));
       ?>
+        <!-- The whole list in one table; paginate() deals its rows out over
+             the columns and pages they need. -->
         <div class="items-cols">
-        <?php foreach ($cols as $col): ?>
           <table class="items">
             <thead>
               <tr><th></th><th>Item</th><th>Qty / Weight</th></tr>
             </thead>
             <tbody>
-              <?php foreach ($col as $s): ?>
+              <?php $prevCat = null; ?>
+              <?php foreach ($scans as $s): ?>
+                <?php if ($s['category'] !== $prevCat): $prevCat = $s['category']; ?>
+                  <tr class="cat-row"<?= (string)$s['category'] === $splitAt ? ' data-split="1"' : '' ?>><td colspan="3"><?= htmlspecialchars($s['category']) ?><span class="cont" hidden> (continued)</span></td></tr>
+                <?php endif; ?>
                 <tr>
                   <td class="cb"><span class="cb-box" aria-hidden="true"></span></td>
                   <td><?= htmlspecialchars($s['generic_name']) ?></td>
@@ -291,8 +331,28 @@ $today = date('M j, Y');
               <?php endforeach; ?>
             </tbody>
           </table>
-        <?php endforeach; ?>
         </div>
+        <!-- A continuation page, cloned by paginate() for each page the list
+             runs on to, with the client's group and barcode as on page 1. -->
+        <template class="page-cont-tpl">
+          <div class="page page-cont">
+            <div class="list-head">
+              <div class="title">
+                <div class="client-info cont-info">
+                  <div><span class="lbl">Name:</span><?= htmlspecialchars($c['name']) ?></div>
+                </div>
+                <h1>Packing &amp; Delivery List<span class="page-of">Page <span class="pg-no">0</span> of <span class="pg-total">0</span></span></h1>
+                <div class="subhead">
+                  <span class="for-date">For <?= htmlspecialchars($sheetDate) ?></span> · Continued from page <span class="pg-prev">0</span>.
+                  <div class="split-note" hidden>A second packer may begin with this page to split the labor of packing this order.</div>
+                </div>
+              </div>
+              <div class="group-box"><?= htmlspecialchars($c['grp']) ?></div>
+              <?= deliveryClientBarcodeHtml((int)$c['id']) ?>
+            </div>
+            <div class="items-cols"></div>
+          </div>
+        </template>
       <?php endif; ?>
     </div>
 
@@ -312,30 +372,116 @@ $today = date('M j, Y');
 <?php endif; ?>
 
 <script>
-  // Zoom each list down just enough to fit one Letter page (10in tall inside
-  // the 0.5in margins, less a little for rounding). Zoom shrinks type, boxes and
-  // padding together. Below 60% the items get too small to pack from, so a very
-  // long order stops there and continues on a second sheet.
-  var SHEET_H = 9.95 * 96, MIN_Z = 0.6;
-  function fitSheet(p) {
-    function height(z) {
-      p.style.setProperty('--z', z);
-      return p.getBoundingClientRect().height;
+  // Lay each client's list out over as many Letter pages as it needs, at full
+  // size (items 12pt): a sheet is full when it would grow past 10in, the
+  // height inside the 0.5in margins (less a little for rounding). A run of
+  // categories that fits its page in one column prints that way, full width;
+  // a longer one runs in two columns, down the left, then the right, then on
+  // to the next page. A category carried into a new column or page repeats
+  // its heading, marked "(continued)", and a heading never stays behind at the
+  // foot of a column without one of its items. The administrator's split (the
+  // category the server marked data-split) always starts a new page.
+  var SHEET_H = 9.95 * 96;
+  function fits(p) { return p.getBoundingClientRect().height <= SHEET_H; }
+
+  function paginate(p1) {
+    var cols1 = p1.querySelector('.items-cols');
+    var tpl   = p1.querySelector('template.page-cont-tpl');
+    if (!cols1 || !tpl || p1.getAttribute('data-paginated')) return;
+    p1.setAttribute('data-paginated', '1');
+    // Measure with the page numbers showing: "Page 1 of 3" can wrap the title
+    // onto a second line. The digits are placeholders until the count is known.
+    p1.querySelector('h1 .page-of').hidden = false;
+
+    // Take the rows out of the one table, grouped by category, and keep the
+    // emptied table (its header) to clone for each column.
+    var table0 = cols1.querySelector('table.items');
+    var tbody0 = table0.tBodies[0];
+    var segments = [[]], grp = null;
+    Array.prototype.slice.call(tbody0.rows).forEach(function (tr) {
+      tbody0.removeChild(tr);
+      if (tr.classList.contains('cat-row')) {
+        if (tr.hasAttribute('data-split') && segments[0].length) segments.push([]);
+        grp = { head: tr, rows: [] };
+        segments[segments.length - 1].push(grp);
+      } else {
+        grp.rows.push(tr);
+      }
+    });
+    cols1.removeChild(table0);
+
+    var pages = [p1], page = p1, cols = cols1;
+    var perPage = 1, colN = 0, tbody = null;
+    var colUsed = false; // the current column holds at least one item
+    function newPage() {
+      var np = tpl.content.firstElementChild.cloneNode(true);
+      var last = pages[pages.length - 1];
+      last.parentNode.insertBefore(np, last.nextSibling);
+      pages.push(np);
+      page = np; cols = np.querySelector('.items-cols'); colN = 0;
     }
-    if (height(1) <= SHEET_H) return;
-    // Binary-search the largest zoom that fits. A straight SHEET_H / height
-    // ratio isn't enough: Chrome rounds zoomed sizes up a little, so a sheet
-    // shrinks less than its zoom.
-    var lo = MIN_Z, hi = 1;
-    for (var i = 0; i < 8; i++) {
-      var mid = (lo + hi) / 2;
-      if (height(mid) <= SHEET_H) lo = mid; else hi = mid;
+    function newColumn() {
+      if (colN === perPage) newPage();
+      cols.classList.toggle('two', perPage === 2);
+      var t = table0.cloneNode(true);
+      cols.appendChild(t);
+      tbody = t.tBodies[0];
+      colN++;
+      colUsed = false;
     }
-    height(lo);
+    function heading(g, continued) {
+      var h = g.head.cloneNode(true);
+      h.removeAttribute('data-split');
+      h.querySelector('.cont').hidden = !continued;
+      tbody.appendChild(h);
+      return h;
+    }
+    // Deal a segment's rows out, perPage columns to a page.
+    function flow(seg) {
+      seg.forEach(function (g) {
+        var head = null;
+        g.rows.forEach(function (tr, k) {
+          if (!head) head = heading(g, k > 0);
+          tbody.appendChild(tr);
+          if (fits(page) || !colUsed) { colUsed = true; return; } // a lone item stays
+          tbody.removeChild(tr);
+          if (tbody.rows[tbody.rows.length - 1] === head) tbody.removeChild(head);
+          newColumn();
+          head = heading(g, k > 0);
+          tbody.appendChild(tr);
+          colUsed = true;
+        });
+      });
+    }
+
+    segments.forEach(function (seg, i) {
+      if (i > 0) {
+        newPage();
+        page.querySelector('.split-note').hidden = false;
+      }
+      // One full-width column when the whole segment fits this page that way.
+      var startCols = cols;
+      perPage = 1; colN = 0; newColumn();
+      seg.forEach(function (g) {
+        heading(g, false);
+        g.rows.forEach(function (tr) { tbody.appendChild(tr); });
+      });
+      if (fits(page)) return;
+      startCols.removeChild(startCols.lastChild);
+      perPage = 2; colN = 0; newColumn();
+      flow(seg);
+    });
+
+    var total = pages.length;
+    pages.forEach(function (p, i) {
+      p.querySelector('h1 .page-of').hidden = total === 1;
+      p.querySelector('.pg-no').textContent = i + 1;
+      p.querySelector('.pg-total').textContent = total;
+      var prev = p.querySelector('.pg-prev');
+      if (prev) prev.textContent = i;
+    });
   }
-  function fitSheets() { document.querySelectorAll('.page').forEach(fitSheet); }
-  fitSheets();
-  window.addEventListener('beforeprint', fitSheets);
+  document.querySelectorAll('.page:not(.page-cont)').forEach(paginate);
 </script>
 
 </body>

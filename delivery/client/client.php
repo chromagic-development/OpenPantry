@@ -18,20 +18,24 @@ $db     = getDB();           // openpantry.db
 $cities = deliveryCities();
 
 // ── Weekly auto-reset ───────────────────────────────────────────────────────
-// The delivery rotation runs a week at a time (Monday–Sunday). The first time
-// this page is loaded in a new week — i.e. once a week, after the previous
-// Sunday — every client's delivered_at is cleared so the whole roster is
-// pending again for the new week. A stored ISO week key (weeks start Monday)
-// guards it so it fires exactly once per week regardless of how many loads.
-$thisWeek = date('o-W'); // ISO-8601 year-week; rolls over each Monday (after Sunday)
-if (setting('delivery_clients_reset_week', '') !== $thisWeek) {
-    $db->exec("UPDATE delivery_clients SET delivered_at = NULL");
-    setSetting('delivery_clients_reset_week', $thisWeek);
-}
+// The delivery rotation runs one round at a time, ending 11:00 PM on the
+// delivery day picked below ("For"; deliveryRoundRollover in
+// ../db.php), after that day's deliveries. The first load after that clears
+// every client's delivered_at so the whole roster is pending again
+// ("↺ Reset all for delivery" still does it by hand).
+deliveryRoundRollover($db);
 
 // ── Mutations (Post/Redirect/Get so refresh doesn't re-submit) ──────────────
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = (string)($_POST['action'] ?? '');
+
+    // "For" day picker: the delivery day of the week. Sets the
+    // date on the printed sheets and when the weekly reset happens.
+    if ($action === 'delivery_day') {
+        deliverySetDay((string)($_POST['day'] ?? ''));
+        header('Location: client.php');
+        exit;
+    }
 
     if ($action === 'save') {
         $id       = (int)($_POST['id'] ?? 0);
@@ -65,11 +69,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($curCity !== '' && !in_array($curCity, $allowedCities, true)) $allowedCities[] = $curCity;
         if ($city !== '' && !in_array($city, $allowedCities, true)) $city = '';
         $phone    = trim((string)($_POST['phone'] ?? ''));
-        $volunteer = trim((string)($_POST['volunteer'] ?? ''));
+        // Volunteer (required): the id of a row on the Volunteers card.
+        $volunteerId = (int)($_POST['volunteer_id'] ?? 0);
+        if (!array_key_exists($volunteerId, deliveryVolunteers($db))) $volunteerId = 0;
         $enabled  = isset($_POST['enabled']) ? 1 : 0;
+        // OrderAhead: out of the delivery rotation for good (status Ignored);
+        // listed only on Print OrderAhead Delivery Barcodes.
+        $orderAhead = isset($_POST['orderahead']) ? 1 : 0;
 
         if ($name === '') {
             header('Location: client.php?err=name' . ($id ? '&edit=' . $id : ''));
+            exit;
+        }
+        if ($volunteerId === 0) {
+            header('Location: client.php?err=volunteer' . ($id ? '&edit=' . $id : ''));
             exit;
         }
 
@@ -83,16 +96,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($id > 0) {
             $db->prepare(
                 "UPDATE delivery_clients
-                    SET name=?, adults=?, children=?, grp=?, address=?, city=?, phone=?, volunteer=?, enabled=?
+                    SET name=?, adults=?, children=?, grp=?, address=?, city=?, phone=?, volunteer_id=?, enabled=?, orderahead=?
                   WHERE id=?"
-            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteer, $enabled, $id]);
+            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteerId, $enabled, $orderAhead, $id]);
+            // An OrderAhead client has no delivery state; clear any, so
+            // unticking OrderAhead later brings them back as Pending.
+            if ($orderAhead) $db->prepare("UPDATE delivery_clients SET delivered_at=NULL WHERE id=?")->execute([$id]);
         } else {
             $nextSort = (int)$db->query("SELECT COALESCE(MAX(sort_order),0)+1 FROM delivery_clients")->fetchColumn();
             $db->prepare(
                 "INSERT INTO delivery_clients
-                    (name, adults, children, grp, address, city, phone, volunteer, enabled, sort_order, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteer, $enabled, $nextSort, now()]);
+                    (name, adults, children, grp, address, city, phone, volunteer_id, enabled, orderahead, sort_order, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteerId, $enabled, $orderAhead, $nextSort, now()]);
         }
         header('Location: client.php?saved=1');
         exit;
@@ -128,6 +144,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit;
     }
 
+    // ── Volunteers card: add, rename, delete ────────────────────────────────
+    // Names are encrypted in delivery_volunteers. Each answers with
+    // ?vol=<code> and lands back on the card. BEGIN IMMEDIATE so two people
+    // adding the same name at once can't both pass the duplicate check.
+    if ($action === 'vol_delete') {
+        // Delete a volunteer and take them off every client they had, in one
+        // transaction. Those clients become unassigned: they print under
+        // "Unassigned (no volunteer)" and need a volunteer chosen when edited.
+        $id = (int)($_POST['vol_id'] ?? 0);
+        $n  = 0;
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $del = $db->prepare("DELETE FROM delivery_volunteers WHERE id=?");
+            $del->execute([$id]);
+            if ($del->rowCount() > 0) {
+                $clr = $db->prepare("UPDATE delivery_clients SET volunteer_id=NULL WHERE volunteer_id=?");
+                $clr->execute([$id]);
+                $n = $clr->rowCount();
+            }
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
+        }
+        header('Location: client.php?vol=' . ($del->rowCount() > 0 ? 'deleted&n=' . $n : 'gone') . '#volunteers');
+        exit;
+    }
+
+    if ($action === 'vol_add' || $action === 'vol_rename') {
+        $code = 'added';
+        $name = deliveryVolunteerClean((string)($_POST['vol_name'] ?? ''));
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $list = deliveryVolunteers($db);
+            $id   = (int)($_POST['vol_id'] ?? 0);
+            if ($name === '') {
+                $code = 'empty';
+            } elseif ($action === 'vol_rename' && !array_key_exists($id, $list)) {
+                $code = 'gone';
+            } elseif (deliveryVolunteerFind($list, $name, $action === 'vol_rename' ? $id : 0) !== null) {
+                $code = 'dup';
+            } elseif ($action === 'vol_add') {
+                $db->prepare("INSERT INTO delivery_volunteers (name, created_at) VALUES (?, ?)")
+                   ->execute([fsMaybeEncrypt($name), now()]);
+            } else {
+                $db->prepare("UPDATE delivery_volunteers SET name=? WHERE id=?")
+                   ->execute([fsMaybeEncrypt($name), $id]);
+                $code = 'renamed';
+            }
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
+        }
+        header('Location: client.php?vol=' . $code . '#volunteers');
+        exit;
+    }
+
     if ($action === 'reorder') {
         // Drag-and-drop reorder of the client list. The JS posts the new
         // ordering as order[]=<id>&order[]=<id>… and we rewrite each row's
@@ -152,17 +226,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 // ── Load ────────────────────────────────────────────────────────────────────
 // Decrypt the PII columns for display / the edit-form prefill ($edit is taken
 // from this list below).
-$clients = array_map('fsDecryptClientFields', $db->query(
-    "SELECT id, name, adults, children, grp, address, city, phone, volunteer, enabled, delivered_at
+$volunteerList = deliveryVolunteers($db); // id => name, A-Z
+$clients = deliveryAttachVolunteers(array_map('fsDecryptClientFields', $db->query(
+    "SELECT id, name, adults, children, grp, address, city, phone, volunteer_id, enabled, orderahead, delivered_at
        FROM delivery_clients
       ORDER BY sort_order, id"
-)->fetchAll());
+)->fetchAll()), $volunteerList);
 
+// OrderAhead clients are never in the rotation: they count as neither
+// pending nor delivered, and show as Ignored.
 $pendingCount   = 0;
 $deliveredCount = 0;
+$orderAheadClients = []; // for the Print OrderAhead Delivery Barcodes picker, A-Z
 foreach ($clients as $c) {
+    if ((int)$c['orderahead'] === 1) { $orderAheadClients[] = $c; continue; }
     if ($c['delivered_at']) $deliveredCount++;
     elseif ((int)$c['enabled'] === 1) $pendingCount++;
+}
+usort($orderAheadClients, function ($a, $b) {
+    return strcasecmp($a['name'], $b['name']) ?: ((int)$a['id'] <=> (int)$b['id']);
+});
+
+// Volunteers for the Print Delivery Menus picker: the ones assigned to a
+// client a menu would print for (enabled, not yet delivered, not OrderAhead),
+// as id => name, A-Z. Clients with no volunteer yet (saved before it was
+// required) get an Unassigned option when there are any.
+$menuVolunteers = [];
+$menuUnassigned = false;
+foreach ($clients as $c) {
+    if ($c['delivered_at'] || (int)$c['enabled'] !== 1 || (int)$c['orderahead'] === 1) continue;
+    $vid = (int)($c['volunteer_id'] ?? 0);
+    if (!isset($volunteerList[$vid])) { $menuUnassigned = true; continue; }
+    $menuVolunteers[$vid] = $volunteerList[$vid];
+}
+uasort($menuVolunteers, fn($x, $y) => strcasecmp($x, $y));
+
+// How many clients each volunteer has (Volunteers card).
+$volunteerCounts = [];
+foreach ($clients as $c) {
+    $vid = (int)($c['volunteer_id'] ?? 0);
+    if ($vid) $volunteerCounts[$vid] = ($volunteerCounts[$vid] ?? 0) + 1;
 }
 
 // If editing, pull the row to pre-fill the form.
@@ -182,8 +285,9 @@ $fGrp      = $edit['grp']      ?? '';
 $fAddress  = $edit['address']  ?? '';
 $fCity     = $edit['city']     ?? '';
 $fPhone     = $edit['phone']     ?? '';
-$fVolunteer = $edit['volunteer'] ?? '';
+$fVolunteerId = (int)($edit['volunteer_id'] ?? 0);
 $fEnabled   = $edit ? (int)$edit['enabled'] === 1 : true;
+$fOrderAhead = $edit ? (int)$edit['orderahead'] === 1 : false;
 
 // Selectable groups for the dropdowns. When editing a client whose group was
 // removed from the picker, keep it as an option so saving doesn't lose it.
@@ -200,54 +304,84 @@ if ($fCity !== '' && !in_array($fCity, $formCities, true)) {
     $formCities[] = $fCity;
 }
 
+$deliveryDay = deliveryDay(); // "For" picker
+
 renderHead('Delivery Clients');
 renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
 ?>
 <div class="container">
 
-  <!-- Row 1: kiosk link + the pending/delivered tally. -->
+  <!-- Row 1: the kiosk link on its own, with the pending/delivered tally. -->
   <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
     <a href="../" class="btn btn-secondary" style="text-decoration:none;"
        target="_blank" rel="noopener">Client Delivery Menu</a>
 
+    <!-- Delivery day: dates the Delivery Order Form, Packing & Delivery List
+         and Call Sheet, and sets the weekly reset (11:00 PM that day). Each
+         option carries its next date so the date beside it updates at once;
+         the change then saves itself. -->
+    <form method="post" action="client.php" id="deliveryDayForm"
+          style="display:flex; align-items:center; gap:8px; margin:0;">
+      <input type="hidden" name="action" value="delivery_day">
+      <label for="deliveryDay"
+             style="margin:0; text-transform:none; font-size:.9rem; font-weight:600;">
+        for
+      </label>
+      <select id="deliveryDay" name="day" style="width:auto;"
+              onchange="deliveryDayChanged(this)">
+        <?php foreach (DELIVERY_DAYS as $d): ?>
+          <option value="<?= $d ?>" data-date="<?= date('M j', deliveryRoundEnd(null, $d)) ?>"
+                  <?= $d === $deliveryDay ? 'selected' : '' ?>><?= $d ?></option>
+        <?php endforeach; ?>
+      </select>
+      <span style="font-size:.9rem; font-weight:600; color:var(--brown);">
+        <span id="deliveryDate"><?= date('M j', deliveryRoundEnd()) ?></span>
+      </span>
+    </form>
+
     <div style="margin-left:auto; font-size:.85rem; color:#777;">
       <strong style="color:var(--green);"><?= $pendingCount ?></strong> pending ·
-      <strong style="color:var(--brown);"><?= $deliveredCount ?></strong> delivered
+      <strong style="color:var(--brown);"><?= $deliveredCount ?></strong> for delivery
     </div>
   </div>
 
-  <!-- Row 2: Print Delivery Menus, Print Call Sheet, Upload Completed
-       Delivery Menus (PDF -> AI -> orders), and Print Packing & Delivery
-       Lists. Ordered to match the workflow: print the anonymous
-       worksheets, print the PII call sheet (stays at the pantry, never
-       scanned), make calls + collect completed menus, upload to AI,
-       print packing lists for delivery. Each Print button toggles its
-       own group-picker that drops in underneath; only one picker is
-       visible at a time. -->
-  <div style="display:flex; align-items:center; gap:8px; flex-wrap:nowrap;
-              margin-bottom:10px;">
-    <button type="button" class="btn btn-secondary row2-btn"
+  <!-- Row 2: what the menu offers (an inventory item reaches the delivery
+       menu only while its Deliverable flag is on, on the Inventory page),
+       then the Delivery Menus printed from it (by group or by volunteer). Each Print button toggles its own picker that drops in
+       under the rows; only one picker is visible at a time. -->
+  <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
+    <a href="../../inventory/inventory.php" class="btn btn-secondary"
+       style="text-decoration:none;" target="_blank" rel="noopener">✅ Enable/Disable Deliverable Items</a>
+
+    <button type="button" class="btn btn-secondary"
             onclick="togglePrintMenus()" aria-controls="printMenusForm">
       🖨 Print Delivery Menus
     </button>
+  </div>
 
-    <button type="button" class="btn btn-secondary row2-btn"
-            onclick="togglePrintCallSheet()" aria-controls="printCallSheetForm">
-      📞 Print Call Sheet
+  <!-- Row 3: Print OrderAhead Delivery Barcodes, then Upload Completed
+       Delivery Menus (PDF -> AI -> orders), then Print Packing & Delivery
+       Lists, in workflow order: make calls +
+       collect completed menus, upload to AI, print packing lists for
+       delivery. -->
+  <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px;">
+    <button type="button" class="btn btn-secondary btn-compact"
+            onclick="togglePrintOrderAhead()" aria-controls="printOrderAheadForm">
+      🏷 Print OrderAhead Delivery Barcodes
     </button>
 
-    <a href="../process_upload.php" class="btn btn-secondary row2-btn"
+    <a href="../process_upload.php" class="btn btn-secondary btn-compact"
        style="text-decoration:none;">
       📤 Upload Completed Delivery Menus
     </a>
 
-    <button type="button" class="btn btn-secondary row2-btn"
+    <button type="button" class="btn btn-secondary btn-compact"
             onclick="togglePrintPacking()" aria-controls="printPackingForm">
       🧾 Print Packing &amp; Delivery Lists
     </button>
   </div>
 
-  <!-- Row 3: group-picker forms. Each lives in its own row and is hidden
+  <!-- Group-picker forms. Each lives in its own row and is hidden
        until the matching Print button is clicked. Clicking the other
        Print button swaps which one is shown so the user never sees both
        at once. -->
@@ -258,39 +392,58 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
                background:var(--cat-bg); border:1px solid var(--border);
                border-radius:8px;">
     <strong style="font-size:.85rem; color:var(--brown);">Print Delivery Menus —</strong>
-    <label for="pm_group"
+    <label for="pm_pick"
            style="margin:0; text-transform:none; font-size:.9rem; font-weight:600;">
-      Group:
+      Group/Volunteer:
     </label>
-    <select id="pm_group" name="group" style="width:auto;">
+    <!-- One picker for both: "group:K-1", "volunteer:Mary Smith" (or the
+         unassigned marker), or all. print_menus.php reads ?pick=. -->
+    <select id="pm_pick" name="pick" style="width:auto;">
       <option value="all">All groups</option>
-      <?php foreach ($groupList as $g): ?>
-        <option value="<?= htmlspecialchars($g) ?>"><?= htmlspecialchars($g) ?></option>
-      <?php endforeach; ?>
+      <optgroup label="Groups">
+        <?php foreach ($groupList as $g): ?>
+          <option value="group:<?= htmlspecialchars($g) ?>"><?= htmlspecialchars($g) ?></option>
+        <?php endforeach; ?>
+      </optgroup>
+      <?php if ($menuVolunteers || $menuUnassigned): ?>
+        <optgroup label="Volunteers">
+          <?php foreach ($menuVolunteers as $vid => $v): ?>
+            <option value="volunteer:<?= (int)$vid ?>"><?= htmlspecialchars($v) ?></option>
+          <?php endforeach; ?>
+          <?php if ($menuUnassigned): ?>
+            <option value="volunteer:<?= CALL_SHEET_UNASSIGNED ?>">Unassigned (no volunteer)</option>
+          <?php endif; ?>
+        </optgroup>
+      <?php endif; ?>
     </select>
     <button type="submit" class="btn btn-primary"
             style="padding:6px 14px; font-size:.85rem;">Print</button>
   </form>
 
-  <form id="printCallSheetForm" method="get" action="../print_call_sheet.php"
+
+  <form id="printOrderAheadForm" method="get" action="../print_orderahead_barcodes.php"
         target="_blank" rel="noopener"
         style="display:none; align-items:center; gap:8px;
                margin:0 0 16px 0; padding:10px 14px;
                background:var(--cat-bg); border:1px solid var(--border);
                border-radius:8px;">
-    <strong style="font-size:.85rem; color:var(--brown);">Print Call Sheet —</strong>
-    <label for="cs_group"
-           style="margin:0; text-transform:none; font-size:.9rem; font-weight:600;">
-      Group:
-    </label>
-    <select id="cs_group" name="group" style="width:auto;">
-      <option value="all">All groups</option>
-      <?php foreach ($groupList as $g): ?>
-        <option value="<?= htmlspecialchars($g) ?>"><?= htmlspecialchars($g) ?></option>
-      <?php endforeach; ?>
-    </select>
-    <button type="submit" class="btn btn-primary"
-            style="padding:6px 14px; font-size:.85rem;">Print</button>
+    <strong style="font-size:.85rem; color:var(--brown);">Print OrderAhead Delivery Barcodes —</strong>
+    <?php if (!$orderAheadClients): ?>
+      <span style="font-size:.85rem; color:#777;">No OrderAhead clients yet. Tick OrderAhead on a client to list them here.</span>
+    <?php else: ?>
+      <label for="oa_client"
+             style="margin:0; text-transform:none; font-size:.9rem; font-weight:600;">
+        Client:
+      </label>
+      <select id="oa_client" name="client" style="width:auto;">
+        <option value="all">All clients</option>
+        <?php foreach ($orderAheadClients as $oc): ?>
+          <option value="<?= (int)$oc['id'] ?>"><?= htmlspecialchars($oc['name'] . ' (' . $oc['grp'] . ')') ?></option>
+        <?php endforeach; ?>
+      </select>
+      <button type="submit" class="btn btn-primary"
+              style="padding:6px 14px; font-size:.85rem;">Print</button>
+    <?php endif; ?>
   </form>
 
   <form id="printPackingForm" method="get" action="../print_packing_lists.php"
@@ -323,7 +476,9 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
   <?php elseif (isset($_GET['reset_all'])): ?>
     <div class="banner success">↺ All clients returned to the delivery rotation.</div>
   <?php elseif (isset($_GET['err']) && $_GET['err'] === 'name'): ?>
-    <div class="banner error">⚠ A first name is required.</div>
+    <div class="banner error">⚠ A name is required.</div>
+  <?php elseif (isset($_GET['err']) && $_GET['err'] === 'volunteer'): ?>
+    <div class="banner error">⚠ Choose a volunteer for the client. Add names on the Volunteers card at the bottom of the page.</div>
   <?php endif; ?>
 
   <!-- Add / edit form ------------------------------------------------------ -->
@@ -335,9 +490,9 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
 
       <div class="row" style="align-items:end;">
         <div style="flex:2 1 200px;">
-          <label for="name">First Name</label>
+          <label for="name">Name</label>
           <input type="text" id="name" name="name" required autocomplete="off"
-                 placeholder="First name only" value="<?= htmlspecialchars($fName) ?>">
+                 placeholder="Client name or initials" value="<?= htmlspecialchars($fName) ?>">
         </div>
         <div style="flex:1 1 110px;">
           <label for="adults">Adults</label>
@@ -390,21 +545,30 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
 
       <div class="row" style="margin-top:14px; align-items:end;">
         <div style="flex:1 1 280px;">
-          <label for="volunteer">Volunteer
-            <span style="font-weight:400; color:#777; text-transform:none; font-size:.75rem;">
-              (optional)
-            </span>
-          </label>
-          <input type="text" id="volunteer" name="volunteer" autocomplete="off"
-                 placeholder="Name of the volunteer assigned to this client"
-                 value="<?= htmlspecialchars($fVolunteer) ?>">
+          <label for="volunteer">Volunteer</label>
+          <select id="volunteer" name="volunteer_id" required>
+            <option value=""<?= isset($volunteerList[$fVolunteerId]) ? '' : ' selected' ?>>Select volunteer…</option>
+            <?php foreach ($volunteerList as $vid => $v): ?>
+              <option value="<?= (int)$vid ?>"<?= $vid === $fVolunteerId ? ' selected' : '' ?>><?= htmlspecialchars($v) ?></option>
+            <?php endforeach; ?>
+          </select>
+          <?php if (!$volunteerList): ?>
+            <div style="font-size:.8rem; color:#a05a00; margin-top:4px;">
+              No volunteers yet. Add one on the <a href="#volunteers">Volunteers</a> card at the bottom of the page.
+            </div>
+          <?php endif; ?>
         </div>
       </div>
 
       <div style="display:flex; align-items:center; gap:18px; margin-top:16px; flex-wrap:wrap;">
         <label style="display:flex; align-items:center; gap:8px; text-transform:none; font-size:.95rem; margin:0; cursor:pointer;">
           <input type="checkbox" name="enabled" value="1" style="width:auto;"<?= $fEnabled ? ' checked' : '' ?>>
-          Enabled (include in delivery rotation)
+          Enabled
+        </label>
+        <label style="display:flex; align-items:center; gap:8px; text-transform:none; font-size:.95rem; margin:0; cursor:pointer;"
+               title="OrderAhead clients are left out of the Client Delivery Menu, Print Delivery Menus and Print Packing &amp; Delivery Lists, and always show as Ignored. They appear on Print OrderAhead Delivery Barcodes.">
+          <input type="checkbox" name="orderahead" value="1" style="width:auto;"<?= $fOrderAhead ? ' checked' : '' ?>>
+          OrderAhead
         </label>
         <div style="margin-left:auto; display:flex; gap:10px;">
           <?php if ($edit): ?>
@@ -424,7 +588,7 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
         <form method="post" action="client.php" style="margin-left:auto;"
               onsubmit="return confirm('Return ALL clients to the pending delivery rotation?');">
           <input type="hidden" name="action" value="reset_all">
-          <button type="submit" class="btn btn-secondary" style="padding:6px 12px; font-size:.8rem;">↺ Reset all delivered</button>
+          <button type="submit" class="btn btn-secondary" style="padding:6px 12px; font-size:.8rem;">↺ Reset all for delivery</button>
         </form>
       <?php endif; ?>
     </div>
@@ -469,8 +633,10 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
             </form>
           </td>
           <td>
-            <?php if ($c['delivered_at']): ?>
-              <span style="color:var(--brown); font-size:.78rem;">✓ Delivered</span>
+            <?php if ((int)$c['orderahead'] === 1): ?>
+              <span style="color:#777; font-size:.78rem;" title="OrderAhead client: not in the delivery rotation">Ignored</span>
+            <?php elseif ($c['delivered_at']): ?>
+              <span style="color:var(--brown); font-size:.78rem;">✓ For Delivery</span>
             <?php else: ?>
               <span style="color:var(--green); font-size:.78rem;">Pending</span>
             <?php endif; ?>
@@ -478,7 +644,7 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
           <td>
             <div class="dc-actions">
               <a href="client.php?edit=<?= (int)$c['id'] ?>" class="btn btn-secondary">Edit</a>
-              <?php if ($c['delivered_at']): ?>
+              <?php if ($c['delivered_at'] && (int)$c['orderahead'] !== 1): ?>
                 <form method="post" action="client.php">
                   <input type="hidden" name="action" value="reset">
                   <input type="hidden" name="id" value="<?= (int)$c['id'] ?>">
@@ -501,8 +667,92 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
     <?php endif; ?>
   </div>
 
+  <!-- Volunteers: the names the Volunteer dropdown offers, encrypted in the
+       delivery_volunteers table. Renaming changes the name on every client
+       assigned to it; deleting also removes it from those clients, leaving
+       them unassigned. ----------------------------------------------------- -->
+  <div class="card" id="volunteers">
+    <h2>Volunteers (<?= count($volunteerList) ?>)</h2>
+    <?php
+      $volN = (int)($_GET['n'] ?? 0);
+      $volMsg = [
+        'deleted' => ['success', '🗑 Volunteer deleted' . ($volN
+                       ? " and removed from $volN " . ($volN === 1 ? 'client' : 'clients')
+                         . '. Choose a new volunteer for ' . ($volN === 1 ? 'that client' : 'them') . ' when you next edit.'
+                       : '.')],
+        'added'   => ['success', '✅ Volunteer added.'],
+        'renamed' => ['success', '✅ Volunteer renamed. Their clients show the new name.'],
+        'empty'   => ['error',   '⚠ Enter a volunteer name.'],
+        'dup'     => ['error',   '⚠ That volunteer is already on the list.'],
+        'gone'    => ['error',   '⚠ That volunteer was not found. Reload the page and try again.'],
+      ][(string)($_GET['vol'] ?? '')] ?? null;
+    ?>
+    <?php if ($volMsg): ?>
+      <div class="banner <?= $volMsg[0] ?>"><?= htmlspecialchars($volMsg[1]) ?></div>
+    <?php endif; ?>
+
+    <?php if (!$volunteerList): ?>
+      <p style="color:#777; padding:4px 0 10px;">No volunteers yet. Add the first one below.</p>
+    <?php else: ?>
+    <table class="data vol-table">
+      <thead><tr><th>Name</th><th class="num">Clients</th><th></th></tr></thead>
+      <tbody>
+      <?php foreach ($volunteerList as $vid => $v): ?>
+        <tr>
+          <td>
+            <span class="vol-name" id="volName<?= (int)$vid ?>"><?= htmlspecialchars($v) ?></span>
+            <form method="post" action="client.php" class="vol-rename" id="volRename<?= (int)$vid ?>" style="display:none;">
+              <input type="hidden" name="action" value="vol_rename">
+              <input type="hidden" name="vol_id" value="<?= (int)$vid ?>">
+              <input type="text" name="vol_name" maxlength="60" required autocomplete="off"
+                     value="<?= htmlspecialchars($v) ?>" aria-label="New name for <?= htmlspecialchars($v) ?>">
+              <button type="submit" class="btn btn-primary">Save</button>
+              <button type="button" class="btn btn-secondary" onclick="volRename(<?= (int)$vid ?>, false)">Cancel</button>
+            </form>
+          </td>
+          <td class="num"><?= (int)($volunteerCounts[$vid] ?? 0) ?></td>
+          <td>
+            <?php $vn = (int)($volunteerCounts[$vid] ?? 0); ?>
+            <div class="vol-actions" id="volActions<?= (int)$vid ?>">
+              <button type="button" class="btn btn-secondary"
+                      onclick="volRename(<?= (int)$vid ?>, true)">Rename</button>
+              <form method="post" action="client.php" style="margin:0;"
+                    data-name="<?= htmlspecialchars($v) ?>" data-clients="<?= $vn ?>"
+                    onsubmit="return volConfirmDelete(this);">
+                <input type="hidden" name="action" value="vol_delete">
+                <input type="hidden" name="vol_id" value="<?= (int)$vid ?>">
+                <button type="submit" class="btn btn-danger">Delete</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table>
+    <?php endif; ?>
+
+    <form method="post" action="client.php" class="vol-add">
+      <input type="hidden" name="action" value="vol_add">
+      <input type="text" name="vol_name" maxlength="60" required autocomplete="off"
+             placeholder="New volunteer's name" aria-label="New volunteer's name">
+      <button type="submit" class="btn btn-secondary">＋ Add Volunteer</button>
+    </form>
+  </div>
+
 </div>
 <style>
+  /* Smaller buttons for the less-used actions (OrderAhead barcodes, Upload,
+     Print Packing & Delivery Lists): about two-thirds the base .btn size. */
+  .btn.btn-compact { padding: 7px 12px; font-size: .85rem; }
+  /* Volunteers card */
+  table.vol-table { width: 100%; margin-bottom: 12px; }
+  table.vol-table td { vertical-align: middle; }
+  table.vol-table .btn { padding: 5px 12px; font-size: .8rem; }
+  .vol-rename { display: flex; gap: 6px; align-items: center; margin: 0; }
+  .vol-rename input[type=text] { max-width: 260px; padding: 5px 8px; }
+  .vol-actions { display: flex; gap: 6px; justify-content: flex-end; }
+  .vol-add { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 0; }
+  .vol-add input[type=text] { max-width: 300px; }
   /* Make the 11-column client table fit the card without horizontal scroll
      by shrinking cell padding + font compared to the base `.data` styles
      (8px 10px / .9rem). Selectors are written as `table.dc-table` so they
@@ -531,17 +781,6 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
   table.dc-table td.dc-drag-cell:active { cursor: grabbing; color: var(--brown); }
   table.dc-table tr.dc-dragging { opacity: .35; }
   table.dc-table tr.dc-dragging td { background: var(--cat-bg); }
-  /* Row 2 action buttons: compact enough that the trio (Print Delivery
-     Menus + Upload Completed Delivery Menus + Print Packing & Delivery
-     Lists) fits the container on a typical desktop without overflow.
-     `flex:1 1 auto` lets them share leftover width if any. */
-  .row2-btn {
-    flex: 1 1 auto;
-    padding: 7px 10px;
-    font-size: .82rem;
-    white-space: nowrap;
-    text-align: center;
-  }
   /* Stack the per-row action buttons vertically so a third (Reset) button
      drops in cleanly under the others without pushing Delete past the card
      edge. Buttons keep their natural compact width (no stretch) so the
@@ -564,9 +803,37 @@ function _showOnly(meId, otherIds) {
   });
   me.style.display = (me.style.display === 'flex') ? 'none' : 'flex';
 }
-function togglePrintMenus()     { _showOnly('printMenusForm',     ['printCallSheetForm', 'printPackingForm']); }
-function togglePrintCallSheet() { _showOnly('printCallSheetForm', ['printMenusForm',     'printPackingForm']); }
-function togglePrintPacking()   { _showOnly('printPackingForm',   ['printMenusForm',     'printCallSheetForm']); }
+// Volunteers card: swap a row's name for its rename form (and back).
+function volRename(i, on) {
+  document.getElementById('volName' + i).style.display = on ? 'none' : '';
+  document.getElementById('volActions' + i).style.display = on ? 'none' : '';
+  var f = document.getElementById('volRename' + i);
+  f.style.display = on ? 'flex' : 'none';
+  if (on) { var inp = f.querySelector('input[name=vol_name]'); inp.focus(); inp.select(); }
+  else f.reset();
+}
+
+// Delete confirmation, naming how many clients lose this volunteer.
+function volConfirmDelete(form) {
+  var name = form.dataset.name, n = parseInt(form.dataset.clients, 10) || 0;
+  var msg = 'Delete volunteer "' + name + '"?';
+  if (n > 0) msg += '\n\n' + name + ' will also be removed from ' + n + (n === 1 ? ' client' : ' clients') +
+                    ', who will then have no volunteer until one is chosen.';
+  return confirm(msg);
+}
+
+var PRINT_PICKERS = ['printMenusForm', 'printOrderAheadForm', 'printPackingForm'];
+function _togglePicker(id) { _showOnly(id, PRINT_PICKERS.filter(function (p) { return p !== id; })); }
+function togglePrintMenus()      { _togglePicker('printMenusForm'); }
+function togglePrintOrderAhead() { _togglePicker('printOrderAheadForm'); }
+function togglePrintPacking()    { _togglePicker('printPackingForm'); }
+
+// "For": show the picked day's next date, then save the day.
+function deliveryDayChanged(sel) {
+  var opt = sel.options[sel.selectedIndex];
+  document.getElementById('deliveryDate').textContent = opt.getAttribute('data-date');
+  sel.form.submit();
+}
 
 // Drag-and-drop reorder of the clients table.
 // Only the leading drag-handle cell is `draggable`, so dragging never

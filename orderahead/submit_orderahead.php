@@ -2,22 +2,41 @@
 // AJAX endpoint for the OrderAhead Distribution Report upload. Parses
 // the uploaded CSV, finds the ItemName / Quantity / TotalPounds columns
 // by header name (case-insensitive), aggregates per-item totals so
-// duplicate rows for the same item sum, then in a single transaction:
-//   1. Decrements inventory per matched row:
+// duplicate rows for the same item sum, then resolves every ItemName to an
+// inventory item:
+//   1. an exact (case-insensitive) match on inventory.generic_name, else
+//   2. a mapping sent with this request (the page's "Try Again"), else
+//   3. a mapping saved in orderahead_map by an earlier upload.
+// A mapping may also say "ignore" (generic_name NULL): nothing is deducted.
+//
+// All or nothing: if any row with a non-zero Quantity or TotalPounds can't
+// be resolved, NOTHING is deducted and the response lists those rows under
+// `unmapped` (with the inventory list to choose from) so staff can map them
+// and resubmit the same file. Otherwise, in a single transaction:
+//   1. Saves the mappings sent with this request.
+//   2. Decrements inventory per resolved item, summing every CSV name that
+//      resolves to the same item:
 //        unit == 'each' → subtract aggregated Quantity
 //        unit == 'lb'   → subtract aggregated TotalPounds
-//   2. Records the import as a closed `orders` row tagged
+//   3. Records the import as a closed `orders` row tagged
 //        "ORDER AHEAD · <filename>"
-//      with one `scans` row per matched deduction. orders_listing.php
-//      detects the ORDER AHEAD prefix and renders an "OrderAhead
-//      delivery" pill; volume_report.php picks the scans up
-//      automatically because it aggregates the scans table by day.
+//      with one `scans` row per deduction. orders_listing.php detects the
+//      ORDER AHEAD prefix and renders an "OrderAhead delivery" pill;
+//      volume_report.php picks the scans up automatically because it
+//      aggregates the scans table by day.
 //
-// Returns JSON:
-//   { ok: true, rows, order_id, applied: [{name, unit, deducted, new_count}, ...],
-//     skipped: [{name, qty, lbs}, ...] }
-// Rows whose ItemName isn't in inventory are reported under `skipped`
-// so staff can fix the upstream naming and re-import if needed.
+// Request: multipart POST with `csv` (the file) and optional `mappings`, a
+// JSON object { "<ItemName from CSV>": "<inventory generic_name>" | "" }
+// where "" means ignore.
+//
+// Returns JSON, either
+//   { ok: true, needs_mapping: true, rows,
+//     unmapped: [{name, qty, lbs}, ...], inventory: [{name, unit}, ...] }
+// or
+//   { ok: true, rows, order_id, mapped_saved,
+//     applied: [{name, unit, deducted, new_count, from: [csvName, ...]}, ...],
+//     ignored: [{name, qty, lbs}, ...],
+//     skipped: [{name, qty, lbs}, ...] }        // zero quantity
 $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
@@ -59,12 +78,15 @@ if (!$fh) {
 // First record is the header row. Locate the three columns we care about
 // by name (case-insensitive, whitespace-trimmed) so the importer keeps
 // working if the export adds or reorders other columns.
-$header = fgetcsv($fh);
+$header = fgetcsv($fh, 0, ",", "\"", "\\");
 if (!$header || !is_array($header)) {
     fclose($fh);
     echo json_encode(['ok' => false, 'error' => 'CSV is empty or unreadable.']);
     exit;
 }
+// Strip a UTF-8 byte-order mark from the first header cell, so a file saved
+// by Excel still finds its first column.
+if (isset($header[0])) $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string)$header[0]);
 $norm = array_map(function ($h) { return strtolower(trim((string)$h)); }, $header);
 $idxName = array_search('itemname',    $norm, true);
 $idxQty  = array_search('quantity',    $norm, true);
@@ -77,11 +99,10 @@ if ($idxName === false || $idxQty === false || $idxLbs === false) {
 }
 
 // Aggregate per-item totals. Duplicate rows for the same ItemName (case
-// differences, multiple shipments in one report) collapse to one entry
-// so the inventory decrement is a single statement per item.
+// differences, multiple shipments in one report) collapse to one entry.
 $totals = []; // lcName => ['name' => display, 'qty' => float, 'lbs' => float]
 $rowCount = 0;
-while (($row = fgetcsv($fh)) !== false) {
+while (($row = fgetcsv($fh, 0, ",", "\"", "\\")) !== false) {
     if ($row === [null] || $row === false) continue; // blank line
     // Skip rows that are short — the CSV might have trailing blank lines.
     if (count($row) <= max($idxName, $idxQty, $idxLbs)) continue;
@@ -104,6 +125,7 @@ if (!$totals) {
         'ok'      => true,
         'rows'    => 0,
         'applied' => [],
+        'ignored' => [],
         'skipped' => [],
     ]);
     exit;
@@ -111,15 +133,111 @@ if (!$totals) {
 
 $db = getDB();
 
-// Pull inventory keyed by lowercased name. We treat inventory as the
+// Pull inventory keyed by lowercased name (for exact matching) and by its
+// stored spelling (for validating mapping targets). Inventory is the
 // authoritative spelling/unit; the CSV name is only used as a key.
-$invByLc = [];
+$invByLc   = [];
+$invByName = [];
 foreach ($db->query("SELECT generic_name, count, unit FROM inventory") as $r) {
     $invByLc[strtolower($r['generic_name'])] = $r;
+    $invByName[$r['generic_name']] = $r;
+}
+
+// Mappings sent with this request (the page's "Try Again"). Keyed by the
+// lowercased CSV name; value is a generic_name, or null for "ignore".
+$submitted = [];
+$rawMap = $_POST['mappings'] ?? '';
+if ($rawMap !== '') {
+    $decoded = json_decode((string)$rawMap, true);
+    if (!is_array($decoded)) {
+        echo json_encode(['ok' => false, 'error' => 'The item mappings could not be read — try again.']);
+        exit;
+    }
+    foreach ($decoded as $csvName => $target) {
+        $lc = strtolower(trim((string)$csvName));
+        if ($lc === '') continue;
+        $target = trim((string)$target);
+        if ($target === '') {
+            $submitted[$lc] = null;
+        } elseif (isset($invByName[$target])) {
+            $submitted[$lc] = $target;
+        } else {
+            // Picked from the page's list, but gone since (merged or deleted
+            // on another screen). Refuse rather than guess.
+            echo json_encode(['ok' => false, 'error' =>
+                '"' . $target . '" is no longer in inventory. Upload the file again to refresh the list.']);
+            exit;
+        }
+    }
+}
+
+// Mappings saved by earlier uploads.
+$stored = [];
+foreach ($db->query("SELECT csv_name_lc, generic_name FROM orderahead_map") as $r) {
+    $stored[$r['csv_name_lc']] = $r['generic_name'];
+}
+
+// Resolve every CSV item. $byTarget collects what each inventory item will
+// be charged, summed across every CSV name that resolves to it.
+$byTarget = [];   // generic_name => ['qty', 'lbs', 'from' => [mapped csv names]]
+$unmapped = [];
+$ignored  = [];
+$skipped  = [];
+$toSave   = [];   // lc => ['name' => csv display name, 'target' => generic_name|null]
+foreach ($totals as $lc => $t) {
+    $isZero = $t['qty'] <= 0 && $t['lbs'] <= 0;
+    $via    = 'exact';
+    if (isset($invByLc[$lc])) {
+        $target = $invByLc[$lc]['generic_name'];
+    } elseif (array_key_exists($lc, $submitted)) {
+        $target = $submitted[$lc];
+        $via    = 'new';
+        $toSave[$lc] = ['name' => $t['name'], 'target' => $target];
+    } elseif (array_key_exists($lc, $stored)
+              && ($stored[$lc] === null || isset($invByName[$stored[$lc]]))) {
+        $target = $stored[$lc];
+        $via    = 'saved';
+    } else {
+        // No match and no usable mapping. A zero-quantity row would deduct
+        // nothing anyway, so it doesn't hold up the import.
+        if ($isZero) {
+            $skipped[] = ['name' => $t['name'], 'qty' => $t['qty'], 'lbs' => $t['lbs']];
+        } else {
+            $unmapped[] = ['name' => $t['name'], 'qty' => $t['qty'], 'lbs' => $t['lbs']];
+        }
+        continue;
+    }
+    if ($target === null) {
+        $ignored[] = ['name' => $t['name'], 'qty' => $t['qty'], 'lbs' => $t['lbs']];
+        continue;
+    }
+    if (!isset($byTarget[$target])) {
+        $byTarget[$target] = ['qty' => 0.0, 'lbs' => 0.0, 'from' => [], 'names' => []];
+    }
+    $byTarget[$target]['qty'] += $t['qty'];
+    $byTarget[$target]['lbs'] += $t['lbs'];
+    $byTarget[$target]['names'][] = $t['name'];
+    if ($via !== 'exact') $byTarget[$target]['from'][] = $t['name'];
+}
+
+if ($unmapped) {
+    // Stop before touching anything: staff map these rows and resend.
+    $inventory = [];
+    foreach ($invByName as $name => $r) {
+        $inventory[] = ['name' => $name, 'unit' => (string)$r['unit']];
+    }
+    usort($inventory, function ($a, $b) { return strcasecmp($a['name'], $b['name']); });
+    echo json_encode([
+        'ok'            => true,
+        'needs_mapping' => true,
+        'rows'          => $rowCount,
+        'unmapped'      => $unmapped,
+        'inventory'     => $inventory,
+    ]);
+    exit;
 }
 
 $applied = [];
-$skipped = [];
 $orderId = null;
 
 // Filename of the upload — used as the second segment of the orders.note
@@ -131,54 +249,63 @@ if (strlen($origName) > 80) $origName = substr($origName, 0, 80);
 
 $db->beginTransaction();
 try {
+    $ts = now();
+
+    // Save the new mappings first — they're kept even if every item they
+    // point at turns out to be zero quantity in this particular report.
+    if ($toSave) {
+        $save = $db->prepare(
+            "INSERT INTO orderahead_map (csv_name_lc, csv_name, generic_name, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(csv_name_lc) DO UPDATE SET
+               csv_name     = excluded.csv_name,
+               generic_name = excluded.generic_name,
+               updated_at   = excluded.updated_at"
+        );
+        foreach ($toSave as $lc => $m) {
+            $save->execute([$lc, $m['name'], $m['target'], $ts, $ts]);
+        }
+    }
+
     $upd = $db->prepare(
         "UPDATE inventory SET count = MAX(0, count - ?), updated_at = ? WHERE generic_name = ?"
     );
-    $ts = now();
     // Collect per-line metadata we'll need for the scans rows below — we
     // can't insert scans yet because we don't have the order_id until we
     // know there's at least one applied line worth saving.
     $scanLines = [];
-    foreach ($totals as $lc => $t) {
-        if (!isset($invByLc[$lc])) {
-            $skipped[] = [
-                'name' => $t['name'],
-                'qty'  => $t['qty'],
-                'lbs'  => $t['lbs'],
-            ];
-            continue;
-        }
-        $inv  = $invByLc[$lc];
+    foreach ($byTarget as $target => $agg) {
+        $inv  = $invByName[$target];
         $unit = $inv['unit'];
         // Pick which CSV column to apply, per the spec.
         $deduct = ($unit === 'lb')
-            ? round((float)$t['lbs'], 2)
-            : (int)round((float)$t['qty']);
+            ? round((float)$agg['lbs'], 2)
+            : (int)round((float)$agg['qty']);
         if ($deduct <= 0) {
-            // Nothing to do — treat as skipped so staff see why this item
-            // didn't change (zero quantity in the report).
-            $skipped[] = [
-                'name' => $t['name'],
-                'qty'  => $t['qty'],
-                'lbs'  => $t['lbs'],
-            ];
+            // Nothing to do (zero in the column this unit reads) — list the
+            // CSV rows as skipped so staff see why the item didn't change.
+            foreach ($agg['names'] as $n) {
+                $t = $totals[strtolower($n)];
+                $skipped[] = ['name' => $t['name'], 'qty' => $t['qty'], 'lbs' => $t['lbs']];
+            }
             continue;
         }
-        $upd->execute([$deduct, $ts, $inv['generic_name']]);
+        $upd->execute([$deduct, $ts, $target]);
         // New on-hand: SQLite's MAX(0, …) clamps to 0, so mirror that here
         // for the response rather than reading the row back.
         $newCount = max(0.0, (float)$inv['count'] - (float)$deduct);
         $applied[] = [
-            'name'      => $inv['generic_name'],
+            'name'      => $target,
             'unit'      => $unit,
             'deducted'  => $deduct,
             'new_count' => $newCount,
+            'from'      => $agg['from'],
         ];
         // Stage the matching scans row data. lb items go in as
         // kind=produce with weight_lbs set; each items as kind=packaged
         // with quantity set — mirrors persistDeliveryOrder().
         $scanLines[] = [
-            'name'    => $inv['generic_name'],
+            'name'    => $target,
             'unit'    => $unit,
             'deduct'  => $deduct,
         ];
@@ -216,9 +343,11 @@ try {
 }
 
 echo json_encode([
-    'ok'       => true,
-    'rows'     => $rowCount,
-    'order_id' => $orderId,
-    'applied'  => $applied,
-    'skipped'  => $skipped,
+    'ok'           => true,
+    'rows'         => $rowCount,
+    'order_id'     => $orderId,
+    'mapped_saved' => count($toSave),
+    'applied'      => $applied,
+    'ignored'      => $ignored,
+    'skipped'      => $skipped,
 ]);

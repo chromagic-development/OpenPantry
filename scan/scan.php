@@ -1924,7 +1924,7 @@ function renderNameMatches() {
          <div class="nm-name">${escape(m.name)}</div>
          ${m.brand ? '<div class="nm-brand">' + escape(m.brand) + '</div>' : ''}
        </div>
-       <div class="nm-code">${escape(m.code)}</div>
+       <div class="nm-code">${escape(codeLabel(m.code))}</div>
      </div>`).join('')
     + `<div class="nm-hint">${unique
         ? '↵ Press Enter or Tab to add this item'
@@ -3938,7 +3938,13 @@ function afterRecord(rec) {
 function showLast(name, code, qtyText) {
   $('lastScanWrap').style.display = 'block';
   $('lastScan').textContent = name;
-  $('lastScanMeta').textContent = code + ' · ' + qtyText;
+  $('lastScanMeta').textContent = codeLabel(code) + ' · ' + qtyText;
+}
+
+// How a code reads on screen. An item added on Lookup Tables with No barcode is
+// keyed internally (lookup.php NO_BARCODE_PREFIX); say so instead of showing it.
+function codeLabel(code) {
+  return String(code || '').indexOf('nobarcode-') === 0 ? 'no barcode' : String(code || '');
 }
 
 const tableState = { rows: [], unique: new Set(), totalWeight: 0, count: 0 };

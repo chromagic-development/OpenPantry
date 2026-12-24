@@ -134,13 +134,136 @@ try {
 
         // ── Admin: save config items ─────────────────────────────────────
         case 'save_config':
-            $items = json_decode(file_get_contents('php://input'), true)['items'] ?? [];
+            $body  = json_decode(file_get_contents('php://input'), true) ?: [];
+            $items = $body['items'] ?? [];
+            // The ids the admin page loaded. Only those may be deleted for being
+            // left out of the save: an item added since the page loaded (the
+            // Inventory page adds one when Deliverable is ticked) is kept. A page
+            // that doesn't send known_ids (one cached from before) gets the old
+            // rule: anything not sent is deleted.
+            $knownIds = isset($body['known_ids']) && is_array($body['known_ids'])
+                ? array_map('intval', $body['known_ids']) : null;
+
+            // Only a signed-in admin page may save (the fp_admin_auth cookie
+            // the admin login sets). The administrator may change anything; a
+            // supervisor may only turn items On or Off and mark them
+            // Unavailable -- enforced here, since the page itself no longer
+            // asks for a password.
+            $role = foodscanAuthRole();
+            if ($role === '') {
+                http_response_code(403);
+                echo json_encode(['success' => false,
+                    'error' => 'You are not signed in. Reload the admin page and sign in again.']);
+                break;
+            }
+
+            // Hold the write lock from the duplicate check through the last
+            // write, so nothing can slip a same-named item in between.
+            $db->exec('BEGIN IMMEDIATE');
+            try {
+
+            if ($role === 'supervisor') {
+                $stored = [];
+                foreach ($db->query("SELECT * FROM config_items")->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $stored[(int)$r['id']] = $r;
+                }
+                $str  = fn($v): string => trim((string)($v ?? ''));
+                $deny = fn(string $what) => new InvalidArgumentException(
+                    'A supervisor can only turn items On or Off and mark them Unavailable. '
+                    . 'Sign in with the administrator password to ' . $what . '.');
+                $sent = [];
+                foreach ($items as $item) {
+                    $id = isset($item['id']) ? (int)$item['id'] : 0;
+                    if (!$id || !isset($stored[$id])) throw $deny('add items');
+                    $old = $stored[$id];
+                    if ($str($item['category'] ?? '') !== $str($old['category'])
+                        || (int)($item['has_detail'] ?? 0) !== (int)($old['has_detail'] ?? 0)
+                        || $str($item['detail_label'] ?? '') !== $str($old['detail_label'])
+                        || $str($item['size_options'] ?? '') !== $str($old['size_options'])
+                        || abs((float)($item['family_factor'] ?? 1) - (float)($old['family_factor'] ?? 1)) > 1e-9
+                        || (int)($item['use_adults'] ?? 0) !== (int)($old['use_adults'] ?? 0)
+                        || (int)($item['use_children'] ?? 0) !== (int)($old['use_children'] ?? 0)) {
+                        throw $deny('change ' . $old['item_name']);
+                    }
+                    $sent[$id] = $item;
+                }
+                foreach ($knownIds ?? array_keys($stored) as $id) {
+                    if (isset($stored[$id]) && !isset($sent[$id])) throw $deny('remove items');
+                }
+                // Only the two columns a supervisor may change; the order of
+                // the list is left as stored.
+                $upd = $db->prepare("UPDATE config_items SET active = ?, unavailable = ? WHERE id = ?");
+                foreach ($sent as $id => $item) {
+                    $upd->execute([(int)($item['active'] ?? 1), (int)($item['unavailable'] ?? 0), $id]);
+                }
+                $db->exec('COMMIT');
+                echo json_encode(['success' => true]);
+                break;
+            }
 
             // Fetch current names for existing items before any changes
             $oldNames = [];
             $existing = $db->query("SELECT id, item_name FROM config_items")->fetchAll(PDO::FETCH_ASSOC);
             foreach ($existing as $row) {
                 $oldNames[(int)$row['id']] = $row['item_name'];
+            }
+
+            // No duplicate names. Every item this save adds, or renames, must
+            // not share its name (case-insensitively, outer spaces ignored)
+            // with any other item left on the list: the others sent, plus the
+            // stored items this save keeps without sending (added since the
+            // page loaded). Duplicates already stored and left alone by this
+            // save don't block it.
+            $normName = function ($n) {
+                $n = trim(preg_replace('/\s+/u', ' ', (string)$n) ?? (string)$n);
+                return function_exists('mb_strtolower') ? mb_strtolower($n, 'UTF-8') : strtolower($n);
+            };
+            // Item names are view-only on the admin page: an existing item
+            // keeps its stored name whatever is posted, and a new one must be a
+            // Generic Name from inventory (saved in inventory's spelling).
+            $inventoryNames = [];
+            foreach (foodscanInventoryGenericNames() as $gn) $inventoryNames[$normName($gn)] = $gn;
+            foreach ($items as $k => $item) {
+                $id = isset($item['id']) ? (int)$item['id'] : 0;
+                if ($id && isset($oldNames[$id])) {
+                    $items[$k]['item_name'] = $oldNames[$id];
+                    continue;
+                }
+                $gn = $inventoryNames[$normName($item['item_name'] ?? '')] ?? null;
+                if ($gn === null) {
+                    throw new InvalidArgumentException(
+                        '"' . trim((string)($item['item_name'] ?? '')) . '" is not a Generic Name in inventory. '
+                        . 'New items can only be chosen from inventory with + Add Item.'
+                    );
+                }
+                $items[$k]['item_name'] = $gn;
+            }
+
+            $sentIds = [];
+            foreach ($items as $item) {
+                $id = isset($item['id']) ? (int)$item['id'] : 0;
+                if ($id && isset($oldNames[$id])) $sentIds[$id] = true;
+            }
+            $nameCount = [];
+            foreach ($items as $item) $nameCount[$normName($item['item_name'] ?? '')][] = $item['item_name'] ?? '';
+            if ($knownIds !== null) {
+                foreach ($oldNames as $id => $n) {
+                    if (!isset($sentIds[$id]) && !in_array($id, $knownIds, true)) {
+                        $nameCount[$normName($n)][] = $n;
+                    }
+                }
+            }
+            foreach ($items as $item) {
+                $id = isset($item['id']) ? (int)$item['id'] : 0;
+                $isNewOrRenamed = !($id && isset($oldNames[$id]))
+                    || $normName($oldNames[$id]) !== $normName($item['item_name'] ?? '');
+                if ($isNewOrRenamed && count($nameCount[$normName($item['item_name'] ?? '')]) > 1) {
+                    throw new InvalidArgumentException(
+                        trim(preg_replace('/\s+/u', ' ', (string)$item['item_name']) ?? '') . ' is already on the item list. '
+                        . 'Rename or remove one of them, then save. (Reload the page if you '
+                        . "don't see the other one: it may have been added from the Inventory page.)"
+                    );
+                }
             }
 
             // Track which IDs are in the new set (to delete removed items)
@@ -200,11 +323,24 @@ try {
             }
 
             // Delete config_items that were removed
-            if (!empty($keptIds)) {
+            if ($knownIds !== null) {
+                $del = $db->prepare("DELETE FROM config_items WHERE id = ?");
+                foreach (array_diff($knownIds, $keptIds) as $goneId) $del->execute([$goneId]);
+            } elseif (!empty($keptIds)) {
                 $placeholders = implode(',', array_fill(0, count($keptIds), '?'));
                 $db->prepare("DELETE FROM config_items WHERE id NOT IN ($placeholders)")->execute($keptIds);
             } else {
                 $db->exec("DELETE FROM config_items");
+            }
+
+                $db->exec('COMMIT');
+            } catch (\Throwable $e) {
+                try { $db->exec('ROLLBACK'); } catch (\Throwable $e2) {}
+                if ($e instanceof InvalidArgumentException) {
+                    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+                    break;
+                }
+                throw $e;
             }
 
             echo json_encode(['success' => true]);

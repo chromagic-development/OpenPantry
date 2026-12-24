@@ -52,6 +52,8 @@ function getDB(): PDO {
     // column only if it's missing, so this is safe to run on every getDB().
     migrateAddInventoryDeliverable($db);
     migrateAddDeliveryClientVolunteer($db);
+    migrateAddDeliveryClientOrderAhead($db);
+    migrateDeliveryVolunteers($db);
     migrateAddInventoryRestockSource($db);
     migrateAddInventoryCountPerCase($db);
     migrateAddInventoryOrderUnit($db);
@@ -60,6 +62,7 @@ function getDB(): PDO {
     migrateAddOrderStation($db);
     migrateAddScanStation($db);
     migrateAddAlertEmailEnabled($db);
+    migrateAddAlertEmailDays($db);
     migrateAddUpcRecalled($db);
     migrateWidenScansGenericIndex($db);
     // Convert a stored plaintext (or previously-encrypted) admin_password into
@@ -244,6 +247,85 @@ function migrateAddDeliveryClientVolunteer(PDO $db): void {
     $db->exec("ALTER TABLE delivery_clients ADD COLUMN volunteer TEXT NOT NULL DEFAULT ''");
 }
 
+// A volunteer's name tidied for storage: trimmed, inner runs of spaces
+// collapsed, at most 60 characters.
+function deliveryVolunteerClean(string $name): string {
+    $name = trim(preg_replace('/\s+/u', ' ', $name) ?? '');
+    return mb_substr($name, 0, 60);
+}
+
+// Two names with the same key are the same volunteer (capitals and spacing
+// ignored).
+function deliveryVolunteerKey(string $name): string {
+    return mb_strtolower(deliveryVolunteerClean($name));
+}
+
+// Volunteers moved into their own encrypted table (delivery_volunteers),
+// with clients pointing at one by delivery_clients.volunteer_id.
+//  1. Adds volunteer_id if it's missing.
+//  2. Moves any plaintext name still in delivery_clients.volunteer into the
+//     table (one row per name, capitals and spacing ignored), links the
+//     client to it and blanks the plaintext. Once done the check finds
+//     nothing, so it costs one indexed-size query per getDB().
+//  3. Encrypts any name stored before encryption was available.
+function migrateDeliveryVolunteers(PDO $db): void {
+    $hasCol = false;
+    foreach ($db->query("PRAGMA table_info(delivery_clients)")->fetchAll(PDO::FETCH_ASSOC) as $c) {
+        if (($c['name'] ?? '') === 'volunteer_id') { $hasCol = true; break; }
+    }
+    if (!$hasCol) $db->exec("ALTER TABLE delivery_clients ADD COLUMN volunteer_id INTEGER");
+
+    $legacy = $db->query("SELECT id, volunteer FROM delivery_clients WHERE volunteer <> ''")->fetchAll(PDO::FETCH_ASSOC);
+    if ($legacy) {
+        $db->exec('BEGIN IMMEDIATE');
+        try {
+            $byKey = [];
+            foreach ($db->query("SELECT id, name FROM delivery_volunteers")->fetchAll(PDO::FETCH_ASSOC) as $v) {
+                $byKey[deliveryVolunteerKey(fsDecrypt((string)$v['name']))] ??= (int)$v['id'];
+            }
+            $ins  = $db->prepare("INSERT INTO delivery_volunteers (name, created_at) VALUES (?, ?)");
+            $link = $db->prepare("UPDATE delivery_clients SET volunteer_id = ?, volunteer = '' WHERE id = ?");
+            $blank = $db->prepare("UPDATE delivery_clients SET volunteer = '' WHERE id = ?");
+            foreach ($legacy as $r) {
+                $name = deliveryVolunteerClean((string)$r['volunteer']);
+                if ($name === '') { $blank->execute([(int)$r['id']]); continue; }
+                $key = deliveryVolunteerKey($name);
+                if (!isset($byKey[$key])) {
+                    $ins->execute([fsMaybeEncrypt($name), now()]);
+                    $byKey[$key] = (int)$db->lastInsertId();
+                }
+                $link->execute([$byKey[$key], (int)$r['id']]);
+            }
+            $db->exec('COMMIT');
+        } catch (Throwable $e) {
+            $db->exec('ROLLBACK');
+            throw $e;
+        }
+    }
+
+    // Names saved while encryption wasn't available yet.
+    if (fsCryptoAvailable()) {
+        $plain = $db->prepare("SELECT id, name FROM delivery_volunteers WHERE name <> '' AND substr(name, 1, ?) <> ?");
+        $plain->execute([strlen(FS_ENC_MARKER), FS_ENC_MARKER]);
+        $upd = $db->prepare("UPDATE delivery_volunteers SET name = ? WHERE id = ?");
+        foreach ($plain->fetchAll(PDO::FETCH_ASSOC) as $v) {
+            $enc = fsMaybeEncrypt((string)$v['name']);
+            if (fsIsEncrypted($enc)) $upd->execute([$enc, (int)$v['id']]);
+        }
+    }
+}
+
+// Adds delivery_clients.orderahead (default 0). An OrderAhead client is kept
+// out of the delivery rotation entirely (status "Ignored" on client.php) and
+// is listed only on "Print OrderAhead Delivery Barcodes".
+function migrateAddDeliveryClientOrderAhead(PDO $db): void {
+    $cols = $db->query("PRAGMA table_info(delivery_clients)")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($cols as $c) {
+        if (($c['name'] ?? '') === 'orderahead') return;
+    }
+    $db->exec("ALTER TABLE delivery_clients ADD COLUMN orderahead INTEGER NOT NULL DEFAULT 0");
+}
+
 // Adds orders.station (default '') so concurrent scanning stations can each
 // own a distinct open order. Existing/legacy orders keep '' — they're already
 // resolved by id, and currentOpenOrder() only scopes the *open* lookup, so the
@@ -285,6 +367,18 @@ function migrateAddAlertEmailEnabled(PDO $db): void {
         if (($c['name'] ?? '') === 'email_enabled') return;
     }
     $db->exec("ALTER TABLE alerts ADD COLUMN email_enabled INTEGER NOT NULL DEFAULT 0");
+}
+
+// Adds alerts.email_days (default 2) on installs created before the reminder
+// email had its own threshold. The email now goes out when the item is down to
+// this many days of stock, rather than when it first drops under the alert's
+// lead time — so existing alerts start emailing at 2 days.
+function migrateAddAlertEmailDays(PDO $db): void {
+    $cols = $db->query("PRAGMA table_info(alerts)")->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($cols as $c) {
+        if (($c['name'] ?? '') === 'email_days') return;
+    }
+    $db->exec("ALTER TABLE alerts ADD COLUMN email_days INTEGER NOT NULL DEFAULT 2");
 }
 
 // Adds upc_lookup.recalled (default 0) on installs created before product

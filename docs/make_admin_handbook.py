@@ -311,10 +311,13 @@ E.append(bullet("<b>UPC / Generic Cache</b> — review and edit AI-derived "
                 "names in place. If it guessed “Beans” when you "
                 "wanted “Black Beans”, fix it here and future scans "
                 "use your edit."))
-E.append(bullet("<b>Add UPC Manually</b> — for codes Open Food Facts "
-                "can't resolve: type the UPC, an optional branded name, and "
-                "the generic name, and the mapping is cached (source "
-                + code("manual") + ") for all future scans of that code."))
+E.append(bullet("<b>Add Non-produce Item Manually</b> (top of the page) — for codes Open "
+                "Food Facts can't resolve: type the UPC, an optional branded "
+                "name, and the generic name, and the mapping is cached (source "
+                + code("manual") + ") for all future scans of that code. Tick "
+                "<b>No barcode</b> to add an item that has none by its generic "
+                "name alone; it then appears on the Inventory page and can be "
+                "added to the order form and delivery menus."))
 E.append(bullet("<b>Naming Unidentified barcodes</b> — a UPC recorded as "
                 "<b>Unidentified</b> (see Ignore Unknown Items) can be named "
                 "right here in the UPC cache instead of waiting for a volunteer "
@@ -518,23 +521,22 @@ E.append(warn("CALL PHP BY ITS ABSOLUTE PATH",
 E.append(kicker("THE ORDERING KIOSK"))
 E += h1("Administering the Menu Counter")
 E.append(bullet("<b>Item admin</b> — add, remove, reorder (drag &amp; "
-                "drop), and toggle items; set category, name, sizes, and the "
+                "drop, within a category: the table lists items in the "
+                "Categories order, as the order form does, so to move an item "
+                "to another category change its Category), and toggle items; set category, name, sizes, and the "
                 "<b>Family Factor</b> (multiplied by household size, capped at "
                 "5, rounded up) that decides how many units land in the pick "
                 "queue."))
-# admin.php's Save modal + save_config's server-side check in menucounter/api.php.
+# admin.php's saveItems + save_config's role check in menucounter/api.php.
 E.append(bullet("<b>Saving item changes</b> — edits stay on the page until "
-                "<b>Save All Changes</b>, which asks for the administrator or "
-                "supervisor password <b>once</b> when the save adds, removes, or "
-                "edits an item's name, category, subtype, Family Factor, or "
-                "Adults/Children setting, and says how many items each way. "
-                "The <b>On</b> and <b>Unavailable</b> toggles and drag "
-                "reordering save without it, so they can be flipped mid-shift. "
-                "The server makes the same check itself against the items it "
-                "holds, so if someone else added an item after your page "
-                "loaded, a save that would delete it asks for the password "
-                "too. Wrong passwords count toward the same lockout as the "
-                "login screen."))
+                "<b>Save All Changes</b>, which saves them straight away with "
+                "no password prompt: only a signed-in session can open the "
+                "page. The administrator can change anything there. A "
+                "<b>supervisor</b> can only turn items <b>On</b> or off and "
+                "tick <b>Unavailable</b>, so those can be flipped mid-shift; "
+                "the other fields are greyed out, + Add Item, Remove and drag "
+                "reordering are hidden, and the server refuses any other "
+                "change from a supervisor session."))
 E.append(bullet("<b>Pick queue (Orders)</b> — the live back-of-house "
                 "dashboard volunteers pull from; auto-refreshes every 5 "
                 "seconds, and stops the pickers with a connection-lost window "
@@ -553,8 +555,13 @@ E.append(bullet("The Menu Counter shares the same login, allowed-IP, and "
 
 E.append(kicker("HOME DELIVERIES"))
 E += h1("Delivery paperwork &amp; the AI upload")
-E.append(bullet("<b>Print Menus (order forms)</b> — one page per pending "
-                "client, with a checkbox per in-stock item. Each item shows "
+E.append(bullet("<b>Print Menus (order forms)</b> — a form per pending "
+                "client, a checkbox per in-stock item, always at <b>12 pt</b>. "
+                "A long menu runs on to more pages (“Page 2 of 3”), "
+                "each with the client's barcode. To choose where a new page "
+                "begins, sign in as administrator and use <b>Add Split</b> "
+                "under <b>Reorder Categories</b> on the Deliveries page; it "
+                "applies to the packing lists too. Each item shows "
                 "its <b>default Qty / Weight in parentheses</b> — e.g. "
                 "<b>(2 each)</b> or <b>(1.5 lb)</b> — computed from that "
                 "client's household size with the same rules the packing list "
@@ -564,7 +571,8 @@ E.append(bullet("<b>Print Menus (order forms)</b> — one page per pending "
 E.append(bullet("<b>Packing &amp; Delivery Lists</b> — per-client pick "
                 "sheets for orders recorded this round. Count items show as "
                 "<b>2 each</b>; produce delivered by weight shows as "
-                "<b>1.5 lb</b>."))
+                "<b>1.5 lb</b>. Also <b>12 pt</b>, in two columns and on to "
+                "more pages when long."))
 # delivery/db.php deliveryWeightLabel(); the packing list passes $eachFirst.
 E.append(bullet("<b>Pieces for by-weight produce</b> — when the item has an "
                 "<b>Avg Wt</b> on the Inventory page, both sheets add the piece "
@@ -576,7 +584,10 @@ E.append(bullet("<b>Pieces for by-weight produce</b> — when the item has an "
 E.append(bullet("<b>AI upload</b> — completed forms are scanned to one "
                 "PDF and read by vision AI in two independent passes; "
                 "disagreements are flagged “verify against the "
-                "paper” in the results table."))
+                "paper” in the results table. All of a client's pages go "
+                "in the same PDF and become one order; a form missing any of "
+                "its pages is not recorded, and the results name the "
+                "missing page."))
 E.append(warn("THE AI READS CHECKBOXES ONLY",
     "The upload reader detects which boxes are marked — it does <b>not</b> "
     "read handwritten Qty / Weight corrections. When a volunteer writes a "

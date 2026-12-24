@@ -5,6 +5,7 @@
 $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
+require_once __DIR__ . '/../delivery/db.php'; // addDeliverableItemsToOrderForm()
 requireLogin();
 $db = getDB();
 
@@ -40,6 +41,8 @@ foreach ($db->query("SELECT DISTINCT generic_name FROM alerts") as $r) {
 }
 
 $saved = false;
+$addedToOrderForm = [];      // names newly listed in Admin -> Manage Items by this save
+$orderFormAddFailed = false;
 $produceCleared = false;
 $alertsCleared = false;
 // Purchased rows saved with an Order Unit but no Avg Wt to convert by
@@ -152,6 +155,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                alt_case        = excluded.alt_case,
                crates_per_case = excluded.crates_per_case"
         );
+        // Deliverable as stored before this save, so a box newly ticked (a row
+        // stored as 0, or a name with no inventory row yet) can be told apart
+        // from one that was already on.
+        $wasDeliverable = [];
+        foreach ($db->query("SELECT generic_name, deliverable FROM inventory") as $c) {
+            $wasDeliverable[$c['generic_name']] = (int)$c['deliverable'];
+        }
+        $newlyDeliverable = [];
         // Current ordering fields, so a submission that omits one of the five
         // (a truncated or hand-rolled POST) preserves it instead of zeroing it.
         // (restocked_purchased comes along for the Avg Wt warning, which only
@@ -174,6 +185,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                  ? $r['unit']
                  : (($names[$name] === 'lb') ? 'lb' : 'each');
             $del = $r['del'] ? 1 : 0;
+            if ($del === 1 && ($wasDeliverable[$name] ?? 0) === 0) $newlyDeliverable[] = $name;
             $updProduce->execute([$u, $name]);
             // Always persist deliverable (independent of count).
             $updDel->execute([$name, $u, now(), $del]);
@@ -228,6 +240,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($r['count'] === '') continue;
             $upd->execute([$name, (float)$r['count'], $u, now()]);
         }
+        // A newly Deliverable item joins PantryPrep's item list (Admin ->
+        // Manage Items) with On unticked and no category, so a category can
+        // be chosen for it there before the delivery menu offers it. Names
+        // already on that list are skipped, so nothing is listed twice.
+        if ($newlyDeliverable && ($pdb = picklistDB())) {
+            try {
+                $addedToOrderForm = addDeliverableItemsToOrderForm($pdb, $newlyDeliverable);
+            } catch (\Throwable $e) {
+                error_log('OpenPantry: adding Deliverable items to the order form failed — ' . $e->getMessage());
+                $orderFormAddFailed = true;
+            }
+        }
         $saved = true;
     }
 }
@@ -260,6 +284,18 @@ renderNav('inventory');
 <div class="container">
   <?php if ($saved): ?>
     <div class="banner success">✅ Inventory updated.</div>
+  <?php endif; ?>
+  <?php if ($addedToOrderForm): ?>
+    <div class="banner success">
+      <span>➕ Added to the order-form item list with On unticked:
+      <?= htmlspecialchars(implode(', ', $addedToOrderForm)) ?>.
+      Choose <?= count($addedToOrderForm) === 1 ? 'its' : 'their' ?> category under
+      <a href="../menucounter/admin/admin.php" target="_blank" rel="noopener">Add/Remove Delivery Items</a>
+      before <?= count($addedToOrderForm) === 1 ? 'it appears' : 'they appear' ?> on the delivery menu.</span>
+    </div>
+  <?php endif; ?>
+  <?php if ($orderFormAddFailed): ?>
+    <div class="banner warn">⚠ Deliverable was saved, but the newly ticked items could not be added to the order-form item list. Add them under Add/Remove Delivery Items.</div>
   <?php endif; ?>
   <?php if ($needsWeight): ?>
     <div class="banner warn">
@@ -329,7 +365,11 @@ renderNav('inventory');
         </colgroup>
         <thead><tr>
           <th>Generic<br>Name</th>
-          <th title="Show this item on the client delivery menu (does not affect the PantryPrep counter form)">Deliver&shy;able</th>
+          <th class="del-th" title="Show this item on the client delivery menu (does not affect the PantryPrep counter form)">Deliver&shy;able
+            <input type="checkbox" id="delAll" class="inv-check del-all"
+                   title="Select or deselect Deliverable for every item the filters are showing. Click Save All to keep the change."
+                   aria-label="Select or deselect Deliverable for all shown items"
+                   onchange="setAllDeliverable(this.checked)"></th>
           <th class="num">Current<br>Count</th>
           <th>Unit</th>
           <th title="The unit the wholesale vendor quotes this item's case in, when it differs from the unit the pantry stocks it in — loose avocados weighed in lb but bought by the 48-count case. Needs an Avg Wt to convert by.">Order<br>Unit</th>
@@ -353,9 +393,9 @@ renderNav('inventory');
                 $count = rtrim(rtrim(number_format((float)$count, 2, '.', ''), '0'), '.');
             }
             $isEach = ($unit === 'each');
-            // Default new rows to deliverable=1 (show on the delivery menu).
-            // Only persisted 0 values flip the checkbox off.
-            $deliverable = ($row === null) ? 1 : (int)($row['deliverable'] ?? 1);
+            // A name with no inventory row yet starts NOT Deliverable; ticking
+            // it lists it in Admin -> Manage Items (see the save handler).
+            $deliverable = ($row === null) ? 0 : (int)($row['deliverable'] ?? 0);
             // Count/Case: 0 = unset → blank field. Trim trailing zeros for display.
             $cpc = (float)($row['count_per_case'] ?? 0);
             $cpcDisplay = $cpc > 0
@@ -477,6 +517,9 @@ renderNav('inventory');
   #invTable .inv-name { overflow-wrap: anywhere; }
   #invTable .inv-updated { color: #777; font-size: .68rem; line-height: 1.3; }
   #invTable .inv-check { width: 20px; height: 20px; cursor: pointer; }
+  /* Select-all box under the Deliverable heading. */
+  #invTable th.del-th { text-align: center; }
+  #invTable .del-all { display: block; margin: 4px auto 0; }
   /* Controls fill their column instead of carrying fixed pixel widths. */
   #invTable select,
   #invTable input[type=number],
@@ -575,7 +618,44 @@ function applyInvFilter() {
   var filtered = (q || kind);
   document.getElementById('invCount').textContent =
     shown + (filtered ? ' of ' + rows.length : ' items');
+  syncDeliverableAll();
 }
+
+// ── Deliverable select / deselect all ─────────────────────────────────────
+// The box under the Deliverable heading sets every row the filters are
+// showing (Type + name search) and leaves hidden rows alone. Like any other
+// edit here, nothing is stored until Save All. The box reads checked when
+// every shown row is Deliverable, empty when none is, and dashed
+// (indeterminate) when some are.
+function shownDeliverableBoxes() {
+  var out = [];
+  document.querySelectorAll('#invTable tbody tr').forEach(function(tr) {
+    if (tr.style.display === 'none') return;
+    var cb = tr.querySelector('input[type=checkbox][name^="deliverable["]');
+    if (cb) out.push(cb);
+  });
+  return out;
+}
+
+function setAllDeliverable(on) {
+  shownDeliverableBoxes().forEach(function(cb) { cb.checked = on; });
+  syncDeliverableAll();
+}
+
+function syncDeliverableAll() {
+  var all = document.getElementById('delAll');
+  if (!all) return;
+  var boxes = shownDeliverableBoxes();
+  var on = boxes.filter(function(cb) { return cb.checked; }).length;
+  all.disabled      = boxes.length === 0;
+  all.checked       = boxes.length > 0 && on === boxes.length;
+  all.indeterminate = on > 0 && on < boxes.length;
+}
+
+// A single row's box changes the summary too.
+document.querySelectorAll('#invTable tbody input[type=checkbox][name^="deliverable["]')
+  .forEach(function(cb) { cb.addEventListener('change', syncDeliverableAll); });
+syncDeliverableAll();
 
 function escHtml(s) {
   return String(s).replace(/[&<>"']/g, function(ch) {

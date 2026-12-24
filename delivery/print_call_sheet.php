@@ -1,8 +1,9 @@
 <?php
 // Printable "call sheet" — a PII cross-reference for the volunteers who
 // phone clients at home to fill out delivery menus on their behalf. One
-// row per pending client; columns: Called checkbox · Notes · Client #N ·
-// Name · Phone · Address, City · Household · Group.
+// row per pending client; columns: Called checkbox · Volunteer · Notes ·
+// Client #N · Name · Phone · Household · Group. No address: the volunteer
+// only phones the client, so the sheet carries no more PII than that needs.
 //
 // This is the ONLY printed document in the delivery flow that carries the
 // phone number. The marked-up worksheet (print_menus.php) and the AI
@@ -11,10 +12,11 @@
 // PII doesn't ride along with scanned forms uploaded to a third party.
 // Shred or file securely at end of day.
 //
-// Filter: ?group=K-1|K-2|E-1|E-2|all (default: all)
+// Filter: ?volunteer=<name>|__all__|__none__ (default: all). A name matches
+//         ignoring capitals and surrounding spaces, like the picker in client.php
+//         that lists it; __none__ is the clients with no volunteer.
 // Scope:  enabled clients with delivered_at IS NULL — same "still pending
-//         this rotation" scope as print_menus.php so the two prints line
-//         up row-for-row when staff produce them at the same time.
+//         this rotation" scope as print_menus.php.
 $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
@@ -23,27 +25,35 @@ requireLogin();
 
 $db = getDB();
 
-$validGroups = deliveryGroups();
-$group       = (string)($_GET['group'] ?? 'all');
-$groupFilter = in_array($group, $validGroups, true) ? $group : 'all';
+// ?volunteer= is a volunteer id, or one of the CALL_SHEET_* markers.
+// (No button links here since Print Call Sheet was removed from client.php;
+// the page still works by URL.)
+$volunteers = deliveryVolunteers($db); // id => name (decrypted), A-Z
+$volunteer  = (string)($_GET['volunteer'] ?? CALL_SHEET_ALL);
+if ($volunteer !== CALL_SHEET_UNASSIGNED && !isset($volunteers[(int)$volunteer])) $volunteer = CALL_SHEET_ALL;
+$volunteerLabel = $volunteer === CALL_SHEET_ALL        ? 'All volunteers'
+               : ($volunteer === CALL_SHEET_UNASSIGNED ? 'Unassigned'
+               : $volunteers[(int)$volunteer]);
 
-$sql = "SELECT id, name, adults, children, grp, address, city, phone, volunteer
-          FROM delivery_clients
-         WHERE enabled = 1 AND delivered_at IS NULL";
-$params = [];
-if ($groupFilter !== 'all') { $sql .= " AND grp = ?"; $params[] = $groupFilter; }
-// Order: group → volunteer (unassigned last) → printed-roster order. Each
-// volunteer's clients cluster together on the sheet so a single volunteer
-// can tear off / circle their block.
-$sql .= " ORDER BY grp,
-                   CASE WHEN volunteer = '' THEN 1 ELSE 0 END,
-                   volunteer COLLATE NOCASE,
-                   sort_order, id";
-$stmt = $db->prepare($sql);
-$stmt->execute($params);
-$clients = array_map('fsDecryptClientFields', $stmt->fetchAll());
+$stmt = $db->prepare("SELECT id, name, adults, children, grp, phone, volunteer_id, sort_order
+                        FROM delivery_clients
+                       WHERE enabled = 1 AND orderahead = 0 AND delivered_at IS NULL");
+$stmt->execute();
+$clients = deliveryAttachVolunteers(array_map('fsDecryptClientFields', $stmt->fetchAll()), $volunteers);
+if ($volunteer === CALL_SHEET_UNASSIGNED) {
+    $clients = array_values(array_filter($clients, fn($c) => $c['volunteer'] === ''));
+} elseif ($volunteer !== CALL_SHEET_ALL) {
+    $clients = array_values(array_filter($clients, fn($c) => (int)$c['volunteer_id'] === (int)$volunteer));
+}
+// Order: volunteer A-Z (unassigned last) → group → printed-roster order, so
+// on the all-volunteers sheet each volunteer's clients form one block they
+// can tear off or circle. Names are encrypted, so this sorts in PHP.
+usort($clients, fn($a, $b) =>
+    [($a['volunteer'] === '') ? 1 : 0, mb_strtolower($a['volunteer']), $a['grp'], (int)$a['sort_order'], (int)$a['id']]
+    <=>
+    [($b['volunteer'] === '') ? 1 : 0, mb_strtolower($b['volunteer']), $b['grp'], (int)$b['sort_order'], (int)$b['id']]);
 
-$today = date('M j, Y');
+$sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.php), not today
 ?>
 <!doctype html>
 <html lang="en">
@@ -51,7 +61,7 @@ $today = date('M j, Y');
 <meta charset="utf-8">
 <link rel="icon" type="image/x-icon" href="../menucounter/favicon.ico">
 <link rel="apple-touch-icon" href="../apple-touch-icon.png">
-<title>Call Sheet — <?= htmlspecialchars($groupFilter) ?> — <?= htmlspecialchars($today) ?></title>
+<title>Call Sheet — <?= htmlspecialchars($volunteerLabel) ?> — <?= htmlspecialchars($sheetDate) ?></title>
 <style>
   body { font-family: Arial, Helvetica, sans-serif; margin: 0; color: #000; background:#fff; }
   .controls {
@@ -96,17 +106,15 @@ $today = date('M j, Y');
     border: 1px solid #aaa; padding: 4px; vertical-align: top;
     page-break-inside: avoid;
   }
-  /* Column sizing: keep Notes wide enough to actually write in, but not so
-     wide that Phone/Address get cramped. The short columns are sized to
-     their content (cell padding adds to these widths) so Address gets the
-     rest of the 7.7in sheet and doesn't wrap into tall rows. */
+  /* Column sizing: the short columns are sized to their content (cell
+     padding adds to these widths) and Notes takes the rest of the 7.7in
+     sheet, so there is room to write. */
   th.col-called,    td.col-called    { width: 38px; text-align: center; }
-  th.col-notes,     td.col-notes     { width: 15%; }
+  th.col-notes,     td.col-notes     { width: auto; }
   th.col-volunteer, td.col-volunteer { width: 76px; font-weight: 700; color: var(--brown, #6B4C11); }
   th.col-client,    td.col-client    { width: 44px; font-family: 'Courier New', monospace; font-weight: 700; }
   th.col-name,      td.col-name      { width: 14%; font-weight: 700; }
   th.col-phone,     td.col-phone     { width: 88px; font-variant-numeric: tabular-nums; }
-  th.col-addr,      td.col-addr      { width: auto; }
   th.col-hh,        td.col-hh        { width: 34px; text-align: center; }
   th.col-grp,       td.col-grp       { width: 34px; text-align: center; font-weight: 700; }
 
@@ -141,7 +149,7 @@ $today = date('M j, Y');
 
 <div class="controls">
   <strong>Print Preview</strong>
-  <span>&middot; Group: <em><?= htmlspecialchars($groupFilter) ?></em></span>
+  <span>&middot; Volunteer: <em><?= htmlspecialchars($volunteerLabel) ?></em></span>
   <span>&middot; <?= count($clients) ?> client(s)</span>
   <span style="margin-left:auto;"></span>
   <button type="button" onclick="window.print()">🖨 Print</button>
@@ -153,8 +161,8 @@ $today = date('M j, Y');
     <div>
       <h1>📞 Delivery Call Sheet</h1>
       <div class="subhead">
-        <?= htmlspecialchars($today) ?>
-        &nbsp;·&nbsp; Group: <strong><?= htmlspecialchars($groupFilter) ?></strong>
+        <?= htmlspecialchars($sheetDate) ?>
+        &nbsp;·&nbsp; Volunteer: <strong><?= htmlspecialchars($volunteerLabel) ?></strong>
         &nbsp;·&nbsp; <?= count($clients) ?> pending client<?= count($clients) === 1 ? '' : 's' ?>
       </div>
     </div>
@@ -163,7 +171,7 @@ $today = date('M j, Y');
 
   <?php if (!$clients): ?>
     <div class="empty">
-      No pending clients to call in group <strong><?= htmlspecialchars($groupFilter) ?></strong>.
+      No pending clients to call for <strong><?= htmlspecialchars($volunteerLabel) ?></strong>.
     </div>
   <?php else: ?>
     <table class="sheet">
@@ -175,15 +183,12 @@ $today = date('M j, Y');
           <th class="col-client">Client</th>
           <th class="col-name">Name</th>
           <th class="col-phone">Phone</th>
-          <th class="col-addr">Address</th>
           <th class="col-hh">A / C</th>
           <th class="col-grp">Grp</th>
         </tr>
       </thead>
       <tbody>
-        <?php foreach ($clients as $c):
-          $cityPart = trim((string)$c['city']) !== '' ? ', ' . $c['city'] : '';
-        ?>
+        <?php foreach ($clients as $c): ?>
           <tr>
             <td class="col-called"><span class="cb-big" aria-hidden="true"></span></td>
             <td class="col-volunteer"><?= htmlspecialchars($c['volunteer'] ?? '') ?></td>
@@ -191,7 +196,6 @@ $today = date('M j, Y');
             <td class="col-client">#<?= (int)$c['id'] ?></td>
             <td class="col-name"><?= htmlspecialchars($c['name']) ?></td>
             <td class="col-phone"><?= htmlspecialchars($c['phone']) ?></td>
-            <td class="col-addr"><?= htmlspecialchars($c['address'] . $cityPart) ?></td>
             <td class="col-hh"><?= (int)$c['adults'] ?> / <?= (int)$c['children'] ?></td>
             <td class="col-grp"><?= htmlspecialchars($c['grp']) ?></td>
           </tr>
