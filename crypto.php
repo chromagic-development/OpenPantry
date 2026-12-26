@@ -149,6 +149,25 @@ function fsDecrypt(string $stored): string {
     return ($plain === false) ? '' : $plain;
 }
 
+// One stored network-gate address, decrypted. '' means the setting is blank. An
+// address that is stored but can't be decrypted (encryption key lost or wrong,
+// sodium missing) comes back as a marker no visitor's address can equal, so the
+// gate stays shut instead of reading it as "no address set" and letting everyone
+// in. Re-saving the address on the Settings page, which needs only the
+// administrator password, clears it.
+const FS_UNREADABLE_IP = '(unreadable)';
+function fsGateIp(string $stored): string {
+    $ip = trim(fsDecrypt($stored));
+    if ($ip !== '' || !fsIsEncrypted($stored)) return $ip;
+    static $logged = false;
+    if (!$logged) {
+        $logged = true;
+        error_log('OpenPantry: a saved network address cannot be decrypted, so the network gate is '
+                . 'refusing everyone it does not recognize. Restore the encryption key, or save the address again.');
+    }
+    return FS_UNREADABLE_IP;
+}
+
 // Encrypt only if not empty and not already encrypted (idempotent — safe to
 // call on values that may already be ciphertext).
 function fsMaybeEncrypt(string $v): string {

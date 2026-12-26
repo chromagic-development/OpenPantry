@@ -43,9 +43,9 @@ $unscanned = op_unscanned_days($db);
 // series fitted here is the series the report fits.
 $histStart = $today->modify('-' . OP_HIST_DAYS . ' days')->format('Y-m-d 00:00:00');
 $stmt = $db->prepare(
-    "SELECT s.generic_name, s.kind,
+    "SELECT s.generic_name, MAX(s.kind) kind,
             DATE(s.scanned_at) day,
-            SUM(s.quantity) qty, SUM(COALESCE(s.weight_lbs,0)) wt
+            SUM(CASE WHEN s.kind='produce' THEN COALESCE(s.weight_lbs,0) ELSE s.quantity END) amt
      FROM scans s
      LEFT JOIN orders o ON o.id = s.order_id
      WHERE s.scanned_at >= ?
@@ -58,8 +58,7 @@ $hist = [];
 $kinds = [];
 foreach ($stmt as $r) {
     $kinds[$r['generic_name']] = $r['kind'];
-    $amt = ($r['kind'] === 'produce') ? (float)$r['wt'] : (float)$r['qty'];
-    $hist[$r['generic_name']][$r['day']] = $amt;
+    $hist[$r['generic_name']][$r['day']] = (float)$r['amt'];
 }
 // Dropped by op_report_rows() too, so this diagnostic keeps reporting on
 // exactly the series the report fits. The placeholder's history is an

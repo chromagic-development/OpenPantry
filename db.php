@@ -541,6 +541,14 @@ function setting(string $key, ?string $default = null): ?string {
     return $v;
 }
 
+// The value exactly as stored, still encrypted. '' when the key has no row.
+function settingStored(string $key): string {
+    $stmt = getDB()->prepare('SELECT value FROM settings WHERE key = ?');
+    $stmt->execute([$key]);
+    $v = $stmt->fetchColumn();
+    return $v === false ? '' : (string)$v;
+}
+
 function setSetting(string $key, string $value): void {
     // Encrypt at rest (every key except the FS_UNENCRYPTED_SETTINGS
     // exemptions). fsMaybeEncrypt is idempotent and leaves empty strings as ''.

@@ -510,8 +510,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 foreach ($flatMenu as $menuRow) {
                     $key = strtolower($menuRow['form_name']);
                     if (!isset($include[$key])) continue;
-                    $itemKeys[] = $menuRow['key'];
-                    if ($menuRow['size'] !== null) $sizesByKey[$menuRow['key']] = $menuRow['size'];
+                    // Each size is its own row on the form but shares its item's
+                    // key: list the key once and collect the sizes under it.
+                    if (!in_array($menuRow['key'], $itemKeys, true)) $itemKeys[] = $menuRow['key'];
+                    if ($menuRow['size'] !== null) $sizesByKey[$menuRow['key']][] = $menuRow['size'];
                     $matched[] = $menuRow['form_name'];
                     if (isset($unsureKeys[$key])) $unsure[] = $menuRow['form_name'];
                 }

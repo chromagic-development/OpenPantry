@@ -9,7 +9,8 @@ require_once __DIR__ . '/../crypto.php'; // shared field-level decryption + acce
 // allowed-hours access gate — reads Eastern wall-clock time on every page.
 date_default_timezone_set('America/New_York');
 
-function foodscanSetting(string $key, ?string $default = null): ?string {
+// $stored = true returns the value exactly as stored, still encrypted.
+function foodscanSetting(string $key, ?string $default = null, bool $stored = false): ?string {
     static $fdb = null;
     static $missing = false;
     if ($missing) return $default;
@@ -31,7 +32,7 @@ function foodscanSetting(string $key, ?string $default = null): ?string {
         if ($v === false) return $default;
         // Settings are encrypted at rest (admin_password stays a plain
         // password_hash). fsDecrypt passes legacy plaintext through untouched.
-        if (fsSettingIsEncrypted($key)) {
+        if (!$stored && fsSettingIsEncrypted($key)) {
             return fsDecrypt((string)$v);
         }
         return (string)$v;
@@ -72,7 +73,7 @@ function foodscanInventoryGenericNames(): array {
 function foodscanAllowedIPs(): array {
     $ips = [];
     foreach (['allowed_ip', 'allowed_ip2', 'allowed_ip3'] as $key) {
-        $ip = trim((string)(foodscanSetting($key, '') ?? ''));
+        $ip = fsGateIp((string)foodscanSetting($key, '', true));
         if ($ip !== '') $ips[] = $ip;
     }
     return $ips;

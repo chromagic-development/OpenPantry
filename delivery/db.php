@@ -869,7 +869,9 @@ function deliveryWeightLabel(float $lbs, float $lbPerEach = 0.0, bool $eachFirst
 //   $group         'K-1'|'K-2'|'E-1'|'E-2'
 //   $adults/$children  household size
 //   $itemKeys      array of menu keys (e.g. 'c:7', 'i:Apples') to deliver
-//   $sizesByKey    optional map of key -> chosen size for has_detail items
+//   $sizesByKey    optional map of key -> chosen size for has_detail items, or a
+//                  list of sizes: each one becomes its own line (the printed
+//                  form has a checkbox per size, so several can be ticked)
 //   $amountsByKey  optional map of key -> hand-adjusted amount (the kiosk's
 //                  amount panel): pounds for a by-weight item, a whole count
 //                  otherwise. Used in place of the calculated amount when it
@@ -922,9 +924,13 @@ function persistDeliveryOrder(
         foreach ($rows as $r) $byKey[$r['key']] = $r;
     }
 
-    $unitOf = [];
+    // The menu matches inventory without regard to case, but the count is
+    // stored under one exact spelling. Scans and the decrement below both use
+    // the inventory row's own spelling, or the UPDATE would match nothing.
+    $invRow = $invRowLc = [];
     foreach ($db->query("SELECT generic_name, unit FROM inventory WHERE " . deliveryStockCondition() . "1")->fetchAll() as $r) {
-        $unitOf[strtolower($r['generic_name'])] = $r['unit'];
+        $invRow[$r['generic_name']] = $r;
+        $invRowLc[strtolower($r['generic_name'])] = $r;
     }
 
     $lines = [];
@@ -943,37 +949,42 @@ function persistDeliveryOrder(
         }
 
         if (!empty($item['has_detail'])) {
-            $size = isset($sizesByKey[$key]) ? trim((string)$sizesByKey[$key]) : '';
-            if ($size === '' || !in_array($size, $item['sizes'], true)) {
-                $size = $item['sizes'][0] ?? '';
+            $sizes = [];
+            foreach ((array)($sizesByKey[$key] ?? []) as $size) {
+                $size = is_string($size) ? trim($size) : '';
+                if (in_array($size, $item['sizes'], true)) $sizes[$size] = true;
             }
-            if ($size === '') continue;
-            $invName = $item['name'] . ' ' . $size;
+            $sizes = $sizes ? array_map('strval', array_keys($sizes))
+                            : array_slice($item['sizes'], 0, 1);
+            $wanted = [];
+            foreach ($sizes as $size) $wanted[] = $item['name'] . ' ' . $size;
         } else {
-            $invName = $item['name'];
+            $wanted = [$item['name']];
         }
 
-        $lc = strtolower($invName);
-        if (!isset($unitOf[$lc])) continue;
+        foreach ($wanted as $menuName) {
+            $inv = $invRow[$menuName] ?? $invRowLc[strtolower($menuName)] ?? null;
+            if ($inv === null) continue;
 
-        if (!empty($qd['by_weight'])) {
-            $lines[] = [
-                'generic_name' => $invName,
-                'unit'         => $unitOf[$lc],
-                'by_weight'    => true,
-                'weight_lbs'   => (float)$qd['weight_lbs'],
-                'quantity'     => 1,
-                'decrement'    => $qd['decrement'],
-            ];
-        } else {
-            $lines[] = [
-                'generic_name' => $invName,
-                'unit'         => $unitOf[$lc],
-                'by_weight'    => false,
-                'weight_lbs'   => null,
-                'quantity'     => $qd['quantity'],
-                'decrement'    => $qd['decrement'],
-            ];
+            if (!empty($qd['by_weight'])) {
+                $lines[] = [
+                    'generic_name' => $inv['generic_name'],
+                    'unit'         => $inv['unit'],
+                    'by_weight'    => true,
+                    'weight_lbs'   => (float)$qd['weight_lbs'],
+                    'quantity'     => 1,
+                    'decrement'    => $qd['decrement'],
+                ];
+            } else {
+                $lines[] = [
+                    'generic_name' => $inv['generic_name'],
+                    'unit'         => $inv['unit'],
+                    'by_weight'    => false,
+                    'weight_lbs'   => null,
+                    'quantity'     => $qd['quantity'],
+                    'decrement'    => $qd['decrement'],
+                ];
+            }
         }
     }
 
@@ -984,6 +995,18 @@ function persistDeliveryOrder(
     $db->beginTransaction();
     try {
         $ts         = now();
+        // Claim the client first, and only while still pending: two kiosks can
+        // have the same client on screen, and the second must not record and
+        // deduct the delivery again.
+        if ($clientId > 0) {
+            $claim = $db->prepare("UPDATE delivery_clients SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL");
+            $claim->execute([$ts, $clientId]);
+            if ($claim->rowCount() === 0) {
+                $db->rollBack();
+                return ['ok' => false, 'error' => "Client #{$clientId} already has a delivery this round, "
+                    . 'or is no longer on the client list. Nothing was saved. Reload the page to continue.'];
+            }
+        }
         $clientFrag = $clientId > 0 ? " · Client #{$clientId}" : '';
         $note       = "DELIVERY{$clientFrag} · Group {$group} · {$adults}A/{$children}C";
 
@@ -1012,10 +1035,6 @@ function persistDeliveryOrder(
                     $decStmt->execute([$ln['quantity'], $ts, $ln['generic_name']]);
                 }
             }
-        }
-        if ($clientId > 0) {
-            $db->prepare("UPDATE delivery_clients SET delivered_at = ? WHERE id = ?")
-               ->execute([$ts, $clientId]);
         }
         $db->commit();
         return ['ok' => true, 'order_id' => $orderId, 'note' => $note, 'lines' => $lines];

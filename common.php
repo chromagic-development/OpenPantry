@@ -467,20 +467,32 @@ function isDbBusyError(\Throwable $e): bool {
 // (the UPDATE below is the transaction's first statement, so BEGIN DEFERRED
 // acquires it immediately) removes the upgrade entirely, and every station that
 // arrives mid-close now waits its turn instead of erroring out.
-function endOrderById(int $orderId): string {
+//
+// Returns null, with nothing changed, when the order is no longer open. The
+// callers look the order up first, but another station (or an administrator's
+// remote End) can close it between that look and this write; only the status
+// test inside the transaction stops the same items being deducted twice.
+function endOrderById(int $orderId): ?string {
     $db = getDB();
     $endedAt = now();
     $db->beginTransaction();
     try {
-        $db->prepare("UPDATE orders SET status='closed', ended_at=? WHERE id=?")
-           ->execute([$endedAt, $orderId]);
+        $close = $db->prepare("UPDATE orders SET status='closed', ended_at=? WHERE id=? AND status='open'");
+        $close->execute([$endedAt, $orderId]);
+        if ($close->rowCount() === 0) {
+            $db->rollBack();
+            return null;
+        }
         // Release the helpers: their next sync sees no order and drops to idle.
         clearOrderAssists($orderId);
 
         // Decrement inventory by what was scanned in this order so the inventory
-        // count reflects what just left the building.
+        // count reflects what just left the building. Each scan is measured by
+        // its own kind: one name can be scanned both by weight and by count in
+        // the same order (loose apples and a bagged UPC), and both must come off.
         $items = $db->prepare(
-            "SELECT generic_name, SUM(quantity) qty, SUM(COALESCE(weight_lbs,0)) wt, kind
+            "SELECT generic_name,
+                    SUM(CASE WHEN kind='produce' THEN COALESCE(weight_lbs,0) ELSE quantity END) amt
              FROM scans WHERE order_id=? GROUP BY generic_name"
         );
         $items->execute([$orderId]);
@@ -491,7 +503,7 @@ function endOrderById(int $orderId): string {
             "UPDATE inventory SET count = MAX(0, count - ?), updated_at=? WHERE generic_name=?"
         );
         foreach ($rows as $row) {
-            $delta = ($row['kind'] === 'produce') ? (float)$row['wt'] : (float)$row['qty'];
+            $delta = (float)$row['amt'];
             // Only decrement existing inventory rows. Closing an order shouldn't
             // imply "the prior count was zero" for an item never counted.
             $exists->execute([$row['generic_name']]);
@@ -521,11 +533,20 @@ function endOrderById(int $orderId): string {
 // newest, this reuses its number instead of skipping it; with another
 // station's order still open, MAX(id) is that order so seq is left effectively
 // unchanged. Either way the next insert is MAX(id)+1, so no live id is ever
-// collided with. Returns when it happened.
-function cancelOrderById(int $orderId): string {
+// collided with. Returns when it happened, or null with nothing changed when the
+// order is no longer open: a closed order has already been deducted, so wiping its
+// scans would lose the record of stock that did leave.
+function cancelOrderById(int $orderId): ?string {
     $db = getDB();
     $db->beginTransaction();
     try {
+        // Changes nothing; it takes the write lock and tests the status under it.
+        $open = $db->prepare("UPDATE orders SET status='open' WHERE id=? AND status='open'");
+        $open->execute([$orderId]);
+        if ($open->rowCount() === 0) {
+            $db->rollBack();
+            return null;
+        }
         $db->prepare("DELETE FROM scans WHERE order_id=?")->execute([$orderId]);
         // Before the order row, so the order_assists foreign key still resolves.
         $db->prepare("DELETE FROM order_assists WHERE order_id=?")->execute([$orderId]);

@@ -886,7 +886,7 @@ function renderQueue() {
     const done     = parseInt(o.completed_items) || 0;
     const pct      = total > 0 ? Math.round((done/total)*100) : 0;
     const allDone  = total > 0 && done === total;
-    const isNew    = (Date.now() - new Date(o.created_at.replace(' ', 'T')).getTime()) < 120000;
+    const isNew    = (Date.now() - new Date(o.created_at.replace(' ', 'T') + 'Z').getTime()) < 120000;
     const timeStr  = formatTime(o.created_at);
     return `<div class="queue-card ${allDone ? 'all-done' : ''} ${o.id == activeOrderId ? 'active' : ''}"
                  onclick="selectOrder(${o.id})" id="qc_${o.id}">
@@ -989,7 +989,7 @@ function renderDetail(order) {
 
     <div class="items-container" id="itemsContainer_${order.id}">
       ${sortedCats.map(cat => `
-        <div class="cat-section" id="catSec_${order.id}_${cat.replace(/\s+/g,'_')}">
+        <div class="cat-section" id="catSec_${order.id}_${escHtml(cat.replace(/\s+/g,'_'))}">
           <div class="cat-title">
             <span class="cat-icon">${CAT_ICONS[cat] || '📦'}</span>
             ${escHtml(cat)}
@@ -1006,9 +1006,9 @@ function renderDetail(order) {
               </div>
 
               <button class="btn-duplicate-item" title="Duplicate this item in the order"
-                      onclick="event.stopPropagation(); duplicateOrderItem(${item.id}, ${order.id}, '${escHtml(item.item_name)}', '${escHtml(item.item_detail||'')}', '${escHtml(item.category||'')}')">＋</button>
+                      onclick="event.stopPropagation(); duplicateOrderItem(${item.id}, ${order.id})">＋</button>
               <button class="btn-remove-item" title="Remove this item from the order"
-                      onclick="event.stopPropagation(); removeOrderItem(${item.id}, ${order.id}, '${escHtml(item.item_name)}')">✕</button>
+                      onclick="event.stopPropagation(); removeOrderItem(${item.id}, ${order.id})">✕</button>
             </div>
           `).join('')}
         </div>
@@ -1096,8 +1096,18 @@ async function toggleItem(itemId, orderId) {
   }
 }
 
+// The buttons pass only ids. Names and sizes are free text, and escHtml()
+// can't make them safe inside an onclick: the browser decodes the attribute
+// before running it as script, so an apostrophe would end the string.
+function findOrderItem(orderId, itemId) {
+  const order = orders.find(o => o.id == orderId);
+  return (order && (order.items || []).find(i => i.id == itemId))
+      || { item_name: 'Item', item_detail: '', category: '' };
+}
+
 // ── Duplicate a single item in an order ─────────────────────────────
-async function duplicateOrderItem(itemId, orderId, itemName, itemDetail, category) {
+async function duplicateOrderItem(itemId, orderId) {
+  const { item_name: itemName, item_detail: itemDetail, category } = findOrderItem(orderId, itemId);
   try {
     const fd = new FormData();
     fd.append('action', 'duplicate_order_item');
@@ -1143,7 +1153,8 @@ async function duplicateOrderItem(itemId, orderId, itemName, itemDetail, categor
 }
 
 // ── Remove a single item from an order ──────────────────────────────
-async function removeOrderItem(itemId, orderId, itemName) {
+async function removeOrderItem(itemId, orderId) {
+  const itemName = findOrderItem(orderId, itemId).item_name;
   try {
     const fd = new FormData();
     fd.append('action', 'remove_order_item');
@@ -1265,7 +1276,7 @@ function formatTime(dtStr) {
 }
 
 function escHtml(str) {
-  return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 // opts.ok: the green connection-restored style; opts.ms: stay up longer

@@ -242,9 +242,11 @@ function op_report_rows(PDO $db, array $opts = []): array {
         ? " AND (o.note IS NULL OR o.note NOT LIKE 'EVENT %')"
         : "";
     $stmt = $db->prepare(
-        "SELECT s.generic_name, s.kind,
+        // Each scan counts by its own kind, as endOrderById() deducts it, so a
+        // name scanned by weight and by count on one day keeps both amounts.
+        "SELECT s.generic_name, MAX(s.kind) kind,
                 DATE(s.scanned_at) day,
-                SUM(s.quantity) qty, SUM(COALESCE(s.weight_lbs,0)) wt
+                SUM(CASE WHEN s.kind='produce' THEN COALESCE(s.weight_lbs,0) ELSE s.quantity END) amt
          FROM scans s
          LEFT JOIN orders o ON o.id = s.order_id
          WHERE s.scanned_at >= ?{$eventFilter}
@@ -255,8 +257,7 @@ function op_report_rows(PDO $db, array $opts = []): array {
     $kinds = [];
     foreach ($stmt as $r) {
         $kinds[$r['generic_name']] = $r['kind'];
-        $amt = ($r['kind'] === 'produce') ? (float)$r['wt'] : (float)$r['qty'];
-        $hist[$r['generic_name']][$r['day']] = $amt;
+        $hist[$r['generic_name']][$r['day']] = (float)$r['amt'];
     }
 
     // Guard the SELECT below against a partial deploy that brought this file up

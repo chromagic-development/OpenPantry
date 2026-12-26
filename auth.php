@@ -242,11 +242,12 @@ function fpRenderAccessDenied(string $reason): void {
 
 // Every public IPv4 address the pantry may be reached from: the primary one
 // plus the two optional extras (Settings -> Secure Network Access). Blank
-// entries drop out, so a set that is entirely blank means "no gate".
+// entries drop out, so a set that is entirely blank means "no gate". One that is
+// set but can't be decrypted stays in as a marker nobody matches (fsGateIp()).
 function fpAllowedIPs(): array {
     $ips = [];
     foreach (['allowed_ip', 'allowed_ip2', 'allowed_ip3'] as $key) {
-        $ip = trim((string)(setting($key, '') ?? ''));
+        $ip = fsGateIp(settingStored($key));
         if ($ip !== '') $ips[] = $ip;
     }
     return $ips;

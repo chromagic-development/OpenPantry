@@ -169,6 +169,10 @@ if ($action === 'end') {
                           . 'changed. Trying again will not help — please tell an administrator.'],
                 500);
     }
+    if ($endedAt === null) {
+        jsonOut(['ok' => false,
+                 'error' => 'Order #' . (int)$open['id'] . ' was already closed.'], 409);
+    }
     jsonOut(['ok' => true, 'order_id' => (int)$open['id'], 'ended_at' => $endedAt]);
 }
 
@@ -190,6 +194,10 @@ if ($action === 'cancel') {
                  'error' => 'Order #' . (int)$open['id'] . ' could not be cancelled and nothing '
                           . 'was changed. Trying again will not help — please tell an '
                           . 'administrator.'], 500);
+    }
+    if ($at === null) {
+        jsonOut(['ok' => false,
+                 'error' => 'Order #' . (int)$open['id'] . ' was already closed.'], 409);
     }
     jsonOut(['ok' => true, 'order_id' => (int)$open['id'], 'cancelled_at' => $at]);
 }
@@ -245,6 +253,9 @@ if ($action === 'remote_end' || $action === 'remote_cancel') {
                  'error' => 'Order #' . $orderId . ' could not be '
                           . ($ended ? 'ended' : 'cancelled') . ' and was not changed. Trying '
                           . 'again will not help — please tell an administrator.'], 500);
+    }
+    if ($at === null) {
+        jsonOut(['ok' => false, 'error' => 'Order #' . $orderId . ' is already closed.'], 409);
     }
     // The station's own state, so the page repaints from one response: the
     // closed order drops out of the Assist card, and a station left in assist

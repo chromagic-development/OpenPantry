@@ -82,6 +82,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!is_array($r) || !isset($r['name'])) continue;
                 $rows[] = [
                     'name'  => (string)$r['name'],
+                    // Absent when the count wasn't edited on the page (see the
+                    // submit script): '' leaves the stored count alone.
                     'count' => (string)($r['count'] ?? ''),
                     'unit'  => (string)($r['unit'] ?? ''),
                     // null = field absent (never true on the JS path, which
@@ -129,6 +131,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
              VALUES (?, ?, ?, ?)
              ON CONFLICT(generic_name) DO UPDATE SET
                count = excluded.count, unit = excluded.unit, updated_at = excluded.updated_at"
+        );
+        // A changed unit on a row whose count wasn't edited.
+        $updUnit = $db->prepare(
+            "UPDATE inventory SET unit = ?, updated_at = ? WHERE generic_name = ? AND unit <> ?"
         );
         // Separate upsert for deliverable so it can be persisted independently
         // of count (rows with no current count still need the flag stored).
@@ -237,7 +243,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $updOrder->execute([$name, $u, now(), $cpc, $ou, $lbe, $alt, $crt]);
             }
             // Persist count + unit only if the user actually entered a value.
-            if ($r['count'] === '') continue;
+            if ($r['count'] === '') {
+                $updUnit->execute([$u, now(), $name, $u]);
+                continue;
+            }
             $upd->execute([$name, (float)$r['count'], $u, now()]);
         }
         // A newly Deliverable item joins PantryPrep's item list (Admin ->
@@ -348,7 +357,9 @@ renderNav('inventory');
       </form>
       <button type="submit" form="invForm" class="btn btn-primary">Save All</button>
     </div>
-    <form method="post" id="invForm">
+    <!-- autocomplete="off" stops the browser refilling old values on a reload,
+         which the submit script would take for edits. -->
+    <form method="post" id="invForm" autocomplete="off">
       <!-- Filled by JS on submit with the whole table as one JSON blob so the
            POST stays at ~1 variable instead of 4 per row (max_input_vars). -->
       <input type="hidden" name="rows_json" id="rowsJson" value="">
@@ -560,7 +571,23 @@ function syncStep(sel) {
   }
 }
 
-// Serialize every row into ONE hidden JSON field at submit time, then disable
+// Has this control been changed since the page was loaded?
+function invEdited(el) {
+  if (!el) return false;
+  if (el.type === 'checkbox') return el.checked !== el.defaultChecked;
+  if (el.tagName === 'SELECT') {
+    var was = 0;
+    for (var i = 0; i < el.options.length; i++) if (el.options[i].defaultSelected) was = i;
+    return el.selectedIndex !== was;
+  }
+  return el.value !== el.defaultValue;
+}
+
+// Only edited rows are sent, and a row's count only when the count itself was
+// edited. The other counts on screen are as old as the page: posting them back
+// would undo every order, delivery and restock recorded since it was opened.
+//
+// Serialize the edited rows into ONE hidden JSON field at submit time, then disable
 // the per-field inputs so they are excluded from the POST. Without this the
 // submission has 3-4 variables per item and PHP's max_input_vars (1000 on
 // most shared hosts) silently drops every row past the first ~250-330 items —
@@ -580,9 +607,10 @@ if (invForm) invForm.addEventListener('submit', function() {
     var altIn   = tr.querySelector('input[name^="alt_case["]');
     var crtIn   = tr.querySelector('input[name^="crates_per_case["]');
     var delCb   = tr.querySelector('input[type=checkbox][name^="deliverable["]');
+    if (![cnt, unitSel, caseIn, ounitSel, lbeaIn, altIn, crtIn, delCb].some(invEdited)) return;
     data.push({
       name:   nameInput.value,
-      count:  cnt ? cnt.value : '',
+      count:  invEdited(cnt) ? cnt.value : '',
       unit:   unitSel ? unitSel.value : '',
       'case': caseIn ? caseIn.value : '',
       ounit:  ounitSel ? ounitSel.value : '',
