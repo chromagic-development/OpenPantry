@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/common.php';
+require_once __DIR__ . '/lookup.php';   // storeLabelSql()
 requireLogin();
 $db = getDB();
 
@@ -11,6 +12,12 @@ $totalOrders   = (int)$db->query("SELECT COUNT(*) FROM orders")->fetchColumn();
 $totalScans    = (int)$db->query("SELECT COUNT(*) FROM scans")->fetchColumn();
 $cachedUpcs    = (int)$db->query("SELECT COUNT(*) FROM upc_lookup")->fetchColumn();
 $produceCount  = (int)$db->query("SELECT COUNT(*) FROM produce_lookup")->fetchColumn();
+// Pounds of produce actually weighed, all time. Store-printed item labels are
+// left out: older rows filed weighed deli meat as kind='produce'.
+$produceLbs    = (float)$db->query(
+    "SELECT COALESCE(SUM(weight_lbs), 0) FROM scans
+     WHERE kind = 'produce' AND NOT " . storeLabelSql('barcode')
+)->fetchColumn();
 
 $recent = $db->query(
     "SELECT o.id, o.started_at, o.ended_at, o.status,
@@ -53,6 +60,7 @@ renderNav('index');
       <div class="stat"><div class="v"><?= $totalScans ?></div><div class="k">Total Scans</div></div>
       <div class="stat"><div class="v"><?= $cachedUpcs ?></div><div class="k">Cached UPCs</div></div>
       <div class="stat"><div class="v"><?= $produceCount ?></div><div class="k">Produce Codes</div></div>
+      <div class="stat"><div class="v"><?= number_format($produceLbs, 1, '.', '') ?></div><div class="k">Total Produce (lb)</div></div>
     </div>
   </div>
 
