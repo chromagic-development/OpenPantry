@@ -120,7 +120,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     // OrderAhead mappings follow the folded row.
                     $db->prepare("UPDATE orderahead_map SET generic_name=?, updated_at=? WHERE generic_name=?")
                        ->execute([$gen, now(), $prev]);
-                    // So does the delivery item list (Add/Remove Delivery Items).
+                    // So does its reorder alert, which would otherwise watch a
+                    // name nothing is recorded under any more. Dropped instead
+                    // when the new name already has one, as Consolidate Names does.
+                    $hasAlert = $db->prepare("SELECT COUNT(*) FROM alerts WHERE generic_name=?");
+                    $hasAlert->execute([$gen]);
+                    if ((int)$hasAlert->fetchColumn() > 0) {
+                        $db->prepare("DELETE FROM alerts WHERE generic_name=?")->execute([$prev]);
+                    } else {
+                        $db->prepare("UPDATE alerts SET generic_name=? WHERE generic_name=?")
+                           ->execute([$gen, $prev]);
+                    }
+                    // And the delivery item list (Add/Remove Delivery Items).
                     $followNote = orderFormFollowNameNote($prev, $gen);
                 }
             }

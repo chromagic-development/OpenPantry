@@ -8,9 +8,8 @@ $adminPassword = foodscanSetting('admin_password', 'admin');
 $clientIp      = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
 
 // ── Persistent auth cookie (2 months) ────────────────────────────────────────
-// Uses header() directly for maximum PHP/server compatibility.
+// Sent by fpSendAuthCookie() in ../../crypto.php, shared with auth.php.
 // Token is a SHA-256 hash of the password — auto-invalidates on password change.
-define('AUTH_COOKIE', 'fp_admin_auth');
 $twoMonths = 60 * 60 * 24 * 60;
 
 function makeAuthToken($password) {
@@ -18,25 +17,11 @@ function makeAuthToken($password) {
 }
 
 function setAuthCookie($password, $duration) {
-    $token   = makeAuthToken($password);
-    $expires = gmdate('D, d M Y H:i:s T', time() + $duration);
-    header('Set-Cookie: ' . AUTH_COOKIE . '=' . $token
-           . '; Expires=' . $expires
-           . '; Max-Age=' . $duration
-           . '; Path=/'
-           . '; HttpOnly'
-           . '; SameSite=Lax', false);
-    $_COOKIE[AUTH_COOKIE] = $token;
+    fpSendAuthCookie(makeAuthToken($password), $duration);
 }
 
 function clearAuthCookie() {
-    header('Set-Cookie: ' . AUTH_COOKIE . '='
-           . '; Expires=Thu, 01 Jan 1970 00:00:00 GMT'
-           . '; Max-Age=0'
-           . '; Path=/'
-           . '; HttpOnly'
-           . '; SameSite=Lax', false);
-    unset($_COOKIE[AUTH_COOKIE]);
+    fpSendAuthCookie('', 0);
 }
 
 // Either the administrator or the supervisor password (Settings -> Supervisor

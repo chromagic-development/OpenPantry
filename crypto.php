@@ -224,6 +224,74 @@ function fsNormalizeHm(string $v): string {
     return '';
 }
 
+// The UTC timestamps bounding a run of Eastern calendar days, as
+// [first second included, first second excluded]. For picklist.db, whose
+// orders.created_at is SQLite's CURRENT_TIMESTAMP and therefore UTC: comparing
+// DATE(created_at) with an Eastern date files every evening order under the next
+// day. Built from real dates, so daylight saving is right on both sides.
+function fsEasternDaysUtc(string $firstDay, string $lastDay): array {
+    $eastern = new DateTimeZone('America/New_York');
+    $utc     = new DateTimeZone('UTC');
+    $from = new DateTimeImmutable($firstDay . ' 00:00:00', $eastern);
+    $to   = (new DateTimeImmutable($lastDay . ' 00:00:00', $eastern))->modify('+1 day');
+    return [$from->setTimezone($utc)->format('Y-m-d H:i:s'),
+            $to->setTimezone($utc)->format('Y-m-d H:i:s')];
+}
+
+// A stored UTC timestamp as Eastern time, in the given date() format.
+function fsUtcToEastern(string $utcStamp, string $format): string {
+    return (new DateTimeImmutable($utcStamp, new DateTimeZone('UTC')))
+        ->setTimezone(new DateTimeZone('America/New_York'))->format($format);
+}
+
+// ── Login cookie ────────────────────────────────────────────────────────────
+// Shared by auth.php and the menucounter admin login. Over HTTPS the cookie is
+// marked Secure, so a browser never repeats it over plain HTTP where it could
+// be read in transit.
+//
+// The site also answers on plain HTTP, on purpose, for when HTTPS is
+// unreachable. A browser holding a Secure cookie refuses to let an HTTP page
+// replace it, so a login made over HTTP goes under a second name; with one name
+// that login would appear to do nothing.
+const FP_AUTH_COOKIE      = 'fp_admin_auth';
+const FP_AUTH_COOKIE_HTTP = 'fp_admin_auth_http';
+
+function fpRequestIsHttps(): bool {
+    $https = strtolower((string)($_SERVER['HTTPS'] ?? ''));
+    if ($https !== '' && $https !== 'off') return true;
+    return strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+}
+
+// The login token this request carries, or ''.
+function fpAuthCookieValue(): string {
+    $names = [FP_AUTH_COOKIE, FP_AUTH_COOKIE_HTTP];
+    if (!fpRequestIsHttps()) $names = array_reverse($names);
+    foreach ($names as $name) {
+        $v = $_COOKIE[$name] ?? '';
+        if (is_string($v) && $v !== '') return $v;
+    }
+    return '';
+}
+
+// Issue the login cookie, or clear it when $token is ''. Uses header() directly
+// for maximum PHP/server compatibility.
+function fpSendAuthCookie(string $token, int $duration): void {
+    $https = fpRequestIsHttps();
+    $use   = $https ? FP_AUTH_COOKIE : FP_AUTH_COOKIE_HTTP;
+    foreach ([FP_AUTH_COOKIE, FP_AUTH_COOKIE_HTTP] as $name) {
+        $set = ($token !== '' && $name === $use);
+        // Whichever name isn't in use is dropped, so an old one can't linger.
+        if (!$set && $token !== '' && !isset($_COOKIE[$name])) continue;
+        $life = $set ? $duration : 0;
+        header('Set-Cookie: ' . $name . '=' . ($set ? $token : '')
+            . '; Expires=' . gmdate('D, d M Y H:i:s T', $set ? time() + $duration : 0)
+            . '; Max-Age=' . $life
+            . '; Path=/; HttpOnly; SameSite=Lax' . ($https ? '; Secure' : ''), false);
+        if ($set) $_COOKIE[$name] = $token;
+        else      unset($_COOKIE[$name]);
+    }
+}
+
 // ── Admin password hashing ──────────────────────────────────────────────────
 // admin_password is stored as a one-way password_hash (bcrypt/argon2) — never
 // recoverable. Shared by foodscan/auth.php and the menucounter admin login so

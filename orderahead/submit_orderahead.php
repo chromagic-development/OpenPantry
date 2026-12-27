@@ -25,11 +25,18 @@
 //      volume_report.php picks the scans up automatically because it
 //      aggregates the scans table by day.
 //
-// Request: multipart POST with `csv` (the file) and optional `mappings`, a
-// JSON object { "<ItemName from CSV>": "<inventory generic_name>" | "" }
+// A report that was already deducted is not deducted again unless the request
+// says `again=1`: orderahead_imports remembers each import by its contents, and
+// the page asks staff before resending.
+//
+// Request: multipart POST with `csv` (the file), optional `again`, and optional
+// `mappings`, a JSON object
+//   { "<ItemName from CSV>": "<inventory generic_name>" | "" }
 // where "" means ignore.
 //
-// Returns JSON, either
+// Returns JSON, one of
+//   { ok: true, already_imported: true, filename, imported_at, order_id }
+// or
 //   { ok: true, needs_mapping: true, rows,
 //     unmapped: [{name, qty, lbs}, ...], inventory: [{name, unit}, ...] }
 // or
@@ -132,6 +139,37 @@ if (!$totals) {
 }
 
 $db = getDB();
+
+// Has this report been deducted before? Hashed from the totals, sorted by name,
+// so the filename, row order and a re-save in Excel make no difference. Checked
+// here so staff hear it before mapping anything, and claimed again inside the
+// transaction below in case two uploads of it arrive together.
+$hashRows = [];
+foreach ($totals as $lc => $t) {
+    $hashRows[] = $lc . "\t" . sprintf('%.4f', $t['qty']) . "\t" . sprintf('%.4f', $t['lbs']);
+}
+sort($hashRows, SORT_STRING);
+$contentHash = hash('sha256', implode("\n", $hashRows));
+$again = ($_POST['again'] ?? '') === '1';
+
+function alreadyImportedReply(PDO $db, string $hash): ?array {
+    $st = $db->prepare("SELECT order_id, filename, imported_at FROM orderahead_imports WHERE content_hash = ?");
+    $st->execute([$hash]);
+    $r = $st->fetch();
+    $st->closeCursor();
+    if (!$r) return null;
+    return [
+        'ok'               => true,
+        'already_imported' => true,
+        'filename'         => $r['filename'],
+        'imported_at'      => date('M j, Y g:i A', strtotime($r['imported_at'])),
+        'order_id'         => (int)$r['order_id'],
+    ];
+}
+if (!$again && ($prior = alreadyImportedReply($db, $contentHash))) {
+    echo json_encode($prior);
+    exit;
+}
 
 // Pull inventory keyed by lowercased name (for exact matching) and by its
 // stored spelling (for validating mapping targets). Inventory is the
@@ -320,6 +358,23 @@ try {
             "INSERT INTO orders (started_at, ended_at, status, note) VALUES (?, ?, 'closed', ?)"
         )->execute([$ts, $ts, $note]);
         $orderId = (int)$db->lastInsertId();
+
+        // Record the import. When another upload of the same report got here
+        // first, undo everything and answer as if it had been seen above.
+        $claim = $db->prepare(
+            "INSERT INTO orderahead_imports (content_hash, order_id, filename, imported_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(content_hash) DO " . ($again
+                ? "UPDATE SET order_id = excluded.order_id, filename = excluded.filename,
+                              imported_at = excluded.imported_at"
+                : "NOTHING")
+        );
+        $claim->execute([$contentHash, $orderId, $origName, $ts]);
+        if ($claim->rowCount() === 0) {
+            $db->rollBack();
+            echo json_encode(alreadyImportedReply($db, $contentHash));
+            exit;
+        }
 
         $insScan = $db->prepare(
             "INSERT INTO scans (order_id, barcode, generic_name, kind, quantity, weight_lbs, scanned_at)

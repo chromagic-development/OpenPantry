@@ -64,8 +64,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // WiFi. Deliberately its own action so the supervisor guard above can
         // let this through while refusing the extras below.
         $ip = trim($_POST['allowed_ip'] ?? '');
-        setSetting('allowed_ip', $ip);
-        $sysSaved = 'IP address updated.';
+        if ($isSupervisor && $ip === '') {
+            // Blank removes the address from the gate, and with the extras
+            // blank too it turns the gate off. Re-pointing it is a supervisor's
+            // job; removing it is the administrator's.
+            $sysError = 'Enter an IP address. Only the administrator can leave it blank, '
+                      . 'because that can turn off the network restriction.';
+        } else {
+            setSetting('allowed_ip', $ip);
+            $sysSaved = 'IP address updated.';
+        }
     } elseif ($action === 'save_ip_extra') {
         // The two optional extras (a backup line, a second site). Administrator
         // only: this action is NOT in the supervisor whitelist above, so a
@@ -649,6 +657,7 @@ renderNav('settings');
         <input type="text" id="allowed_ip" name="allowed_ip"
                value="<?= htmlspecialchars($allowedIp) ?>"
                placeholder="<?= htmlspecialchars($myIp) ?>"
+               <?= $isSupervisor ? 'required' : '' ?>
                style="font-family:monospace;">
         <button type="submit" class="btn btn-primary">Set IP Address</button>
         <button type="button" class="btn btn-secondary"

@@ -23,8 +23,11 @@ if (!$name) {
 }
 
 // ── Family size (capped at 5) ─────────────────────────────────────────────────
-$adults     = max(0, (int)($_POST['adults']   ?? 1));
-$children   = max(0, (int)($_POST['children'] ?? 0));
+// Adults and children are each held to the form's own maximum (index.php offers
+// up to 6). Items counted per child or per adult use these directly, so without
+// a limit a made-up number would insert that many rows for each one.
+$adults     = min(6, max(0, (int)($_POST['adults']   ?? 1)));
+$children   = min(6, max(0, (int)($_POST['children'] ?? 0)));
 $familySize = min($adults + ($children / 2), 5);
 if ($familySize < 1) $familySize = 1; // at least 1
 

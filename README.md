@@ -125,7 +125,8 @@ All of these draw from the same inventory pool:
 - **Events** — logs internal consumption (Breakfast Cafe, Community Supper,
   etc.) as an order tagged `EVENT · <type> · <initials>`.
 - **OrderAhead** — imports a Distribution Report CSV and decrements inventory
-  by matching each row's item name against your generic names.
+  by matching each row's item name against your generic names. A report that was
+  already imported is recognised by its contents, and asks before deducting again.
 - **Restock** — staff stage counts per item and submit a batch that *adds* to
   inventory (split by purchased vs. donated for the Purchased-% column). This
   is a pure inventory mutation — no order/scan rows, so it stays out of the
@@ -155,8 +156,10 @@ All of these draw from the same inventory pool:
 - **Impact** — the funder/board view, and the only report that reads *both*
   databases. Pounds distributed and meals provided, households and people
   reached, service channels, top items, donated-vs-purchased sourcing, and
-  (from `picklist.db`) counter requests with their fill rate. Weighed produce
-  is real; packaged goods are counted, so any pound or meal figure uses the
+  (from `picklist.db`) counter requests. Pet food, diapers and other non-food
+  are left out of the pounds and meals, and milk and juice are weighed by the
+  carton size in their name. Weighed produce
+  is real; other packaged goods are counted, so any pound or meal figure uses the
   average-item-weight and pounds-per-meal assumptions set at the top of the
   page and restated in the report's Methodology card. No client PII appears.
   The window opens on the first of last month and then remembers the last
@@ -228,9 +231,10 @@ server only.
   under **Settings** immediately.
 - **Supervisor login** (optional, Settings → 🔑 Supervisor Password). A second
   shared password, hashed the same way, that opens every page and report the
-  admin password does — with one exception: the **Settings** page is read-only
-  for a supervisor apart from the **Public IPv4 Address** controls (*Use My
-  Current IP* / *Set IP Address*). It's for whoever opens the pantry: they can
+  admin password does — with a few limits: **Lookup Tables** and **Consolidate
+  Names** are read-only, and so is the **Settings** page apart from the Tare and
+  the **Public IPv4 Address** controls (*Use My Current IP* / *Set IP Address*),
+  where a supervisor can change the address but not blank it. It's for whoever opens the pantry: they can
   re-point the network gate at today's WiFi address without holding the keys to
   the OpenAI key, the mail settings, or the passwords. Setting or removing it
   takes the current administrator password, and doing so signs out anyone using

@@ -136,10 +136,24 @@ if ($action === 'start') {
     }
     // Auto-close only THIS station's stale open orders, so starting an order on
     // one scanner never closes another scanner's in-progress order. Each station
-    // keeps at most one open order; other stations are untouched.
+    // keeps at most one open order; other stations are untouched. Closed the same
+    // way End closes it, so what was scanned into it still comes off inventory.
     $station = currentStationId();
-    $close = $db->prepare("UPDATE orders SET status='closed', ended_at=? WHERE status='open' AND station=?");
-    $close->execute([now(), $station]);
+    $stale = $db->prepare("SELECT id FROM orders WHERE status='open' AND station=?");
+    $stale->execute([$station]);
+    foreach ($stale->fetchAll(PDO::FETCH_COLUMN) as $staleId) {
+        try {
+            endOrderById((int)$staleId);
+        } catch (\Throwable $e) {
+            error_log('OpenPantry: closing stale order #' . (int)$staleId . ' failed — ' . $e->getMessage());
+            jsonOut(['ok' => false,
+                     'error' => isDbBusyError($e)
+                        ? 'The database was busy — nothing was changed. Scan the item again.'
+                        : 'This station\'s earlier order #' . (int)$staleId . ' could not be closed. '
+                          . 'Please tell an administrator.'],
+                    isDbBusyError($e) ? 503 : 500);
+        }
+    }
     $ins = $db->prepare("INSERT INTO orders (started_at, status, station) VALUES (?, 'open', ?)");
     $ins->execute([now(), $station]);
     $id = (int)$db->lastInsertId();

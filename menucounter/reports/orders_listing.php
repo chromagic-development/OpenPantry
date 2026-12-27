@@ -20,8 +20,14 @@ date_default_timezone_set('America/New_York');
 $defaultStart = date('Y-m-d');
 $defaultEnd   = date('Y-m-d');
 
-$dateStart    = $_GET['date_start'] ?? $defaultStart;
-$dateEnd      = $_GET['date_end']   ?? $defaultEnd;
+// Anything that isn't a real date falls back to the default: these are turned
+// into timestamps below.
+function reportDate($v, string $default): string {
+    if (!is_string($v) || !preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $v, $m)) return $default;
+    return checkdate((int)$m[2], (int)$m[3], (int)$m[1]) ? $v : $default;
+}
+$dateStart    = reportDate($_GET['date_start'] ?? null, $defaultStart);
+$dateEnd      = reportDate($_GET['date_end']   ?? null, $defaultEnd);
 
 // ── Load all distinct filter options from DB ─────────────────────────────────
 $allCategories = $db->query("SELECT DISTINCT category FROM order_items ORDER BY category")->fetchAll(PDO::FETCH_COLUMN);
@@ -32,8 +38,10 @@ $selCats   = $_GET['categories'] ?? [];
 $selItems  = $_GET['items']      ?? [];
 
 // ── Build query ──────────────────────────────────────────────────────────────
-$conditions = ["DATE(o.created_at) BETWEEN :ds AND :de"];
-$params     = [':ds' => $dateStart, ':de' => $dateEnd];
+// created_at is stored in UTC, so the chosen Eastern days become a UTC range.
+list($utcFrom, $utcTo) = fsEasternDaysUtc($dateStart, $dateEnd);
+$conditions = ["o.created_at >= :ds AND o.created_at < :de"];
+$params     = [':ds' => $utcFrom, ':de' => $utcTo];
 
 if (!empty($selCats)) {
     $placeholders = implode(',', array_map(function($i) { return ":c$i"; }, array_keys($selCats)));

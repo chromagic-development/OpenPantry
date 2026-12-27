@@ -57,25 +57,29 @@ if ($userStart !== null) {
 }
 
 // ── Query: daily order count and item count ───────────────────────────────────
+// created_at is stored in UTC. The chosen Eastern days become a UTC range, and
+// each order is put on its Eastern day here: SQLite has no US daylight-saving
+// rules to group by.
+list($utcFrom, $utcTo) = fsEasternDaysUtc($dateStart, $dateEnd);
 $sql = "
     SELECT
-        DATE(o.created_at)         AS day,
-        COUNT(DISTINCT o.id)       AS order_count,
+        o.created_at,
         COUNT(oi.id)               AS item_count
     FROM orders o
     LEFT JOIN order_items oi ON oi.order_id = o.id
-    WHERE DATE(o.created_at) BETWEEN :ds AND :de
-    GROUP BY DATE(o.created_at)
-    ORDER BY DATE(o.created_at) ASC
+    WHERE o.created_at >= :ds AND o.created_at < :de
+    GROUP BY o.id
 ";
 $stmt = $db->prepare($sql);
-$stmt->execute([':ds' => $dateStart, ':de' => $dateEnd]);
-$rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$stmt->execute([':ds' => $utcFrom, ':de' => $utcTo]);
 
 // ── Fill in missing days with zero ───────────────────────────────────────────
 $dataByDay = [];
-foreach ($rows as $r) {
-    $dataByDay[$r['day']] = $r;
+foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+    $day = fsUtcToEastern($r['created_at'], 'Y-m-d');
+    if (!isset($dataByDay[$day])) $dataByDay[$day] = ['order_count' => 0, 'item_count' => 0];
+    $dataByDay[$day]['order_count']++;
+    $dataByDay[$day]['item_count'] += (int)$r['item_count'];
 }
 
 $allDays      = [];

@@ -121,8 +121,9 @@ CREATE TABLE IF NOT EXISTS upc_lookup (
     -- scan rows. See UNIDENTIFIED_NAME in lookup.php.
     generic_name  TEXT NOT NULL,
     -- 'unidentified' is the placeholder above, and the one value a station is
-    -- allowed to overwrite in place.
-    source        TEXT NOT NULL,  -- 'off+ai' | 'manual' | 'off-only' | 'unidentified'
+    -- allowed to overwrite in place. 'unidentified-retry' is the same thing written
+    -- while Open Food Facts was unreachable; a later scan asks again.
+    source        TEXT NOT NULL,  -- 'off+ai' | 'manual' | 'off-only' | 'unidentified' | 'unidentified-retry'
     created_at    TEXT NOT NULL,
     updated_at    TEXT,
     -- Product recall. Ticked from the Recalled column on the Lookup Tables
@@ -322,4 +323,15 @@ CREATE TABLE IF NOT EXISTS orderahead_map (
     generic_name  TEXT,               -- inventory item to deduct; NULL = ignore
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL
+);
+
+-- OrderAhead reports already deducted, so the same one isn't deducted twice.
+-- Keyed on the report's contents rather than its filename: a renamed or
+-- re-saved copy is still recognised, and next week's report under the same
+-- filename is not mistaken for this one.
+CREATE TABLE IF NOT EXISTS orderahead_imports (
+    content_hash  TEXT PRIMARY KEY,
+    order_id      INTEGER NOT NULL,   -- the orders row the import created
+    filename      TEXT NOT NULL,
+    imported_at   TEXT NOT NULL
 );

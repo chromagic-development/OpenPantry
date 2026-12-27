@@ -20,7 +20,6 @@
 require_once __DIR__ . '/crypto.php';    // fpVerifyAdminPassword, fsScheduleAllowsNow
 require_once __DIR__ . '/ratelimit.php'; // progressive login throttle + soft-lock
 
-if (!defined('AUTH_COOKIE')) define('AUTH_COOKIE', 'fp_admin_auth');
 const FP_COOKIE_TTL = 5184000; // 60 days, matches admin/admin.php
 
 function fpMakeAuthToken(string $password): string {
@@ -28,24 +27,16 @@ function fpMakeAuthToken(string $password): string {
 }
 
 function fpIsAuthenticated(string $password): bool {
-    $cookie = $_COOKIE[AUTH_COOKIE] ?? '';
+    $cookie = fpAuthCookieValue();
     return $cookie !== '' && hash_equals(fpMakeAuthToken($password), $cookie);
 }
 
 function fpSetAuthCookie(string $password, int $duration): void {
-    $token = fpMakeAuthToken($password);
-    $expires = gmdate('D, d M Y H:i:s T', time() + $duration);
-    header('Set-Cookie: ' . AUTH_COOKIE . '=' . $token
-        . '; Expires=' . $expires . '; Max-Age=' . $duration
-        . '; Path=/; HttpOnly; SameSite=Lax', false);
-    $_COOKIE[AUTH_COOKIE] = $token;
+    fpSendAuthCookie(fpMakeAuthToken($password), $duration); // crypto.php
 }
 
 function fpClearAuthCookie(): void {
-    header('Set-Cookie: ' . AUTH_COOKIE . '='
-        . '; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0'
-        . '; Path=/; HttpOnly; SameSite=Lax', false);
-    unset($_COOKIE[AUTH_COOKIE]);
+    fpSendAuthCookie('', 0);
 }
 
 // ── Supervisor password ──────────────────────────────────────────────────
@@ -74,7 +65,7 @@ function fpVerifySupervisorPassword(string $submitted): bool {
 // so if both passwords were somehow set to the same text the session is the
 // more privileged one rather than silently the lesser.
 function fpAuthRole(): string {
-    $cookie = $_COOKIE[AUTH_COOKIE] ?? '';
+    $cookie = fpAuthCookieValue();
     if ($cookie === '') return '';
     if (hash_equals(fpMakeAuthToken((string)(setting('admin_password', 'admin') ?? 'admin')), $cookie)) {
         return 'admin';

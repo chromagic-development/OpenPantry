@@ -1,7 +1,7 @@
 <?php
 // Shared layout for every FoodScan page. Reuses PantryPrep color tokens.
 require_once __DIR__ . '/db.php';
-require_once __DIR__ . '/auth.php'; // defines AUTH_COOKIE; no auth check fires until a page calls requireLogin/requireAllowedIP
+require_once __DIR__ . '/auth.php'; // no auth check fires until a page calls requireLogin/requireAllowedIP
 
 // Force a consistent timezone for every page so the timestamp `now()` writes
 // to the scans table matches the date used by report filters. Without this,
@@ -237,7 +237,7 @@ function renderNav(string $active = ''): void {
         echo '</div>';
     }
     // Show logout only if the admin cookie is currently valid.
-    if (isset($_COOKIE[AUTH_COOKIE]) && $_COOKIE[AUTH_COOKIE] !== '') {
+    if (fpAuthCookieValue() !== '') {
         echo '<a href="' . $p . 'logout/" class="nav-logout">🔒 Log out</a>';
     }
     echo '</nav>';

@@ -45,6 +45,11 @@ require_once __DIR__ . '/../delivery/db.php'; // orderFormFollowNameNote(): merg
 requireLogin();
 $db = getDB();
 
+// Merging and removing names rewrites history and can't be undone, so like the
+// Lookup Tables page this one is read-only for a supervisor session. Settings
+// already withholds the button that opens it; this covers arriving by URL.
+$isSupervisor = fpIsSupervisor();
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 // Every generic name known to the database, with what each table holds for it.
@@ -237,6 +242,11 @@ $msg     = null;
 $msgKind = 'success';
 
 $action = $_SERVER['REQUEST_METHOD'] === 'POST' ? (string)($_POST['action'] ?? '') : '';
+if ($isSupervisor && $action !== '') {
+    $msg = 'Supervisor access: this page is read-only. Sign in with the administrator password to merge or remove names.';
+    $msgKind = 'error';
+    $action = '';
+}
 
 if ($action === 'merge') {
     $src = trim((string)($_POST['source_name'] ?? ''));
@@ -375,6 +385,17 @@ renderNav('dedupe');
     </div>
   <?php endif; ?>
 
+  <?php if ($isSupervisor): ?>
+    <div class="banner warn">
+      <div style="font-size:1.2rem;">🔑</div>
+      <div>
+        <strong>Supervisor sign-in — this page is read-only.</strong>
+        The names below are shown for reference. Merging or removing one rewrites
+        past scans and can't be undone, so it needs the administrator password.
+      </div>
+    </div>
+  <?php endif; ?>
+
   <div class="card">
     <h2>🔀 Merge Duplicate Items</h2>
     <p style="font-size:.85rem; color:#777; margin-bottom:16px;">
@@ -387,6 +408,7 @@ renderNav('dedupe');
     </p>
 
     <form method="POST" id="mergeForm">
+      <fieldset style="border:0; padding:0; margin:0; min-width:0;"<?= $isSupervisor ? ' disabled' : '' ?>>
       <input type="hidden" name="action" value="merge">
       <div class="row" style="align-items:flex-start;">
         <div style="flex:1 1 260px;">
@@ -441,6 +463,7 @@ renderNav('dedupe');
         <button type="submit" class="btn btn-primary" onclick="return opConfirm();">🔀 Merge Items</button>
         <button type="button" class="btn btn-secondary" onclick="opClear()">↺ Clear</button>
       </div>
+      </fieldset>
     </form>
   </div>
 
@@ -466,10 +489,10 @@ renderNav('dedupe');
             <span style="color:#777; font-size:.78rem;">
               <?= (int)$r['scans'] ?> scan<?= $r['scans'] === 1 ? '' : 's' ?>
             </span>
-            <button type="button" class="op-pick" data-role="target" data-name="<?= htmlspecialchars($m) ?>"
+            <button type="button" class="op-pick"<?= $isSupervisor ? ' disabled' : '' ?> data-role="target" data-name="<?= htmlspecialchars($m) ?>"
                     style="border:none; background:#fff; color:var(--brown); border-radius:10px;
                            padding:2px 8px; font-size:.72rem; font-weight:700; cursor:pointer;">keep</button>
-            <button type="button" class="op-pick" data-role="source" data-name="<?= htmlspecialchars($m) ?>"
+            <button type="button" class="op-pick"<?= $isSupervisor ? ' disabled' : '' ?> data-role="source" data-name="<?= htmlspecialchars($m) ?>"
                     style="border:none; background:#fff; color:var(--red); border-radius:10px;
                            padding:2px 8px; font-size:.72rem; font-weight:700; cursor:pointer;">merge</button>
           </span>
@@ -533,7 +556,7 @@ renderNav('dedupe');
             <?php endif; ?>
           </td>
           <td>
-            <?php if (!$deletable): ?>
+            <?php if (!$deletable || $isSupervisor): ?>
               <span style="color:#ccc;">—</span>
             <?php else: ?>
               <form method="POST" style="margin:0;" onsubmit="return opConfirmDelete(this);">

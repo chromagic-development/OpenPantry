@@ -116,7 +116,7 @@ function foodscanVerifySupervisorPassword(string $submitted): bool {
 // renewal keeps a supervisor session a supervisor session. Null rather than ''
 // because an empty stored password is itself a (legacy) valid seed.
 function foodscanAuthSeed(): ?string {
-    $cookie = $_COOKIE['fp_admin_auth'] ?? '';
+    $cookie = fpAuthCookieValue(); // ../crypto.php
     if ($cookie === '') return null;
     $admin = (string)foodscanSetting('admin_password', 'admin');
     if (hash_equals(fpMcAuthToken($admin), $cookie)) return $admin;

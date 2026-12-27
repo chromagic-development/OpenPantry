@@ -10,8 +10,7 @@
 //   openpantry.db  — orders + scans: food that actually left the building,
 //                    measured (produce lb) or counted (packaged each).
 //   picklist.db    — PantryPrep counter requests: what households asked for,
-//                    their size (adults/children), and how much of the request
-//                    was actually filled.
+//                    and their size (adults/children).
 //
 // The two are separate flows, not two views of one flow — the counter order
 // form is filled in by a household, the scans are recorded at checkout — so
@@ -246,9 +245,115 @@ foreach ($db->query("SELECT generic_name, lb_per_each FROM inventory WHERE lb_pe
     $lbEach[(string)$r['generic_name']] = (float)$r['lb_per_each'];
 }
 
+// ── Food groups, non-food and liquids, by name ────────────────────────────
+// Which food group each generic name belongs to (used by the plate and calorie
+// cards), and from it the two things every pound figure on the page needs:
+// which items are not food at all, and which are liquids sold by volume.
+$produceNames = [];
+foreach ($db->query("SELECT DISTINCT generic_name FROM produce_lookup") as $r) {
+    $produceNames[(string)$r['generic_name']] = true;
+}
+// Food groups by generic name, first match wins. Names put the food anywhere
+// ("Canned Corn", "Corn Flakes Cereal", "Popcorn"), so order carries most of
+// the logic: snack foods and sweets come first, so Butter Crackers, Peanut
+// Butter Cookies and Chocolate Chips are snacks whatever else they name;
+// breads come before the sugars and meats that name a bun's use (Honey Wheat
+// Bread, Hot Dog Buns), fats/sugars/drinks before the foods they are made from
+// (Strawberry Jam, Chicken Broth), mixed dishes
+// before their ingredients (Chicken Noodle Soup), and grains before the fruit
+// that flavours a cereal (Raisin Bran). The short list of overrides up top is
+// the handful of names a later, broader rule would misfile. The standard
+// food-group rules (USDA's, which the plate guides follow) decide the edge cases: butter, cream cheese and sour cream are
+// fats, not dairy; almond, oat and rice milk are not dairy; eggs, beans, nuts
+// and seeds are protein; 100% juice is fruit.
+$mpMeatRe = '/\b(?:' . implode('|', array_map(function ($w) { return preg_quote($w, '/'); },
+            array_keys($proteinMap))) . ')(?:e?s)?\b|fish|\b(?:' . implode('|', $fishSpecies) . ')(?:e?s)?\b/';
+$mpRules = [
+    ['/\b(?:cat|pet|bird)s?\b|(?<!hot |corn |pretzel )\bdogs?\b|rabbit food|litter|diapers?|wipes|tampons?|\bpads\b|detergent|soap|tissues?|towels?|toilet|tooth|mouth ?wash|shaving|lotion|shampoo|deodorant|razors?|jeans|socks|'
+     . 'cookware|aluminum (?:pan|foil)|cleaner|dishwashing|dryer sheets|trash bags|napkins|paper plates|wax paper|plastic (?:wrap|utensils)|body wash|conditioner|dental floss|denture|cosmetics|guinea pig|light bulb|craft supplies|band aids/', 'nonfood'],
+    // Snack foods and highly processed sweets, by the words their names use.
+    // The look-behinds keep out the few that only share a word: English
+    // muffins are bread, apple chips dried fruit, fish cakes protein.
+    ['/snacks?\b|(?<!apple |banana )chips|popcorn(?! seasoning)|pretzels?|crisps|puffs|crackers?|'
+     . 'cookies?|brownies?|(?<!fish |crab )\bcakes?\b|cupcakes?|cheesecake|pastr(?:y|ies)|croissants?|danish|donuts?|doughnuts?|'
+     . 'cinnamon rolls?|turnovers?|\bpies?\b|strudel|eclairs?|(?<!english )muffins?|toaster|'
+     . 'candy|candies|chocolate(?! milk)|marshmallows?|jelly beans|gumm(?:y|ies)|licorice|lollipops?|fudge|frosting|icing|'
+     . 'pudding|gelatin|dessert|wafers|ginger snaps|\bbars?\b|\bsweets\b/', 'snacks'],
+    ['/peanut butter|butter beans/', 'protein'],
+    ['/\b(?:mac|macaroni|shells) (?:and|&) cheese\b|egg noodles/', 'grains'],
+    ['/100% juice|apple ?sauce|\b(?:apple|banana) chips\b/', 'fruits'],
+    ['/\b(?:vegetable|tomato) juice\b|\b(?:pasta|tomato|marinara|spaghetti|pizza) sauce\b|salad greens|spring mix|mustard greens|sugar snap|snap peas?|bean sprouts|chili peppers?/', 'vegetables'],
+    ['/\b(?:almond|oat|rice|coconut|cashew) milk\b|\b(?:lemon|lime) juice\b/', 'extras'],
+    ['/\b(?:breads?|buns?|rolls?|bagels?|biscuits?|muffins?|tortillas?|pitas?|waffles?)\b/', 'grains'],
+    ['/\bbutter\b|\boils?\b|spreads?\b|cooking spray|margarine|shortening|\blard\b|mayo|cream cheese|sour cream|creamer|whipped|ice cream|'
+     . 'sugar|syrup|\bhoney\b|\bjams?\b|jelly|preserves|\bdip\b|'
+     . 'coffee|\btea\b|(?:sparkling|spring|bottled|mineral|seltzer|drinking) water|soda|lemonade|drinks?|punch|beverages?|bloody mary|'
+     . 'ketchup|mustard|relish|sauce|dressing|vinaigrette|vinegar|\bsalt\b|seasoning|spices?|black pepper|grinder|pickle[ds]?|olives?|broth|bouillon|gravy|miso|powder|recipe mix|soup mix|extract|yeast/', 'extras'],
+    ['/soups?\b|chowder|\bstew\b|\bchili\b|sandwich|\bkits?\b|curry|\bbowls?\b|salad|dumplings?|pizza|burritos?|entrees?|\bmeals?\b/', 'mixed'],
+    ['/\bmilk\b|buttermilk|cheese\b|yogurt|kefir/', 'dairy'],
+    [$mpMeatRe, 'protein'],
+    ['/\beggs?\b|hot dogs?|sausages?|bratwurst|kielbasa|bologna|liverwurst|salami|pepperoni|jerky|steaks?\b|hamburgers?|burgers?|patties|meatballs?|'
+     . '(?<!green |string |wax )\bbeans?\b|lentils?|chick ?peas?|garbanzo|black[- ]eyed peas|split peas|hummus|tofu|tempeh|'
+     . '\bnuts?\b|almonds?|pistachios?|cashews?|peanuts?|walnuts?|pecans?|seeds\b|clams?|shrimp|\bcrab\b|oysters?|mussels?|scallops?|lobster/', 'protein'],
+    ['/cereal|\boats?\b|oatmeal|granola|flour|masa|pasta|macaroni|noodles?|spaghetti|rotini|penne|fettuccine|linguine|lasagna|ramen|\brice\b|barley|quinoa|couscous|bulgur|grits|polenta|matzos?|taco shells|stuffing|croutons|pancake|baking mix/', 'grains'],
+    ['/fruits?\b|juice|berr(?:y|ies)\b|apples?\b|apricots?|bananas?|cherr(?:y|ies)|clementines?|grapes?\b|grapefruit|kiwi|\blemons?\b|\blimes?\b|mangos?|mangoes|\bmelons?|watermelons?|cant[ae]loupe|honeydew|nectarines?|oranges?|mandarins?|tangerines?|peach(?:es)?\b|pears?\b|pineapples?|plums?\b|prunes?|raisins?|\bdates\b|\bfigs?\b|papaya|pomegranates?/', 'fruits'],
+    ['/vegetables?|veggies?|artichokes?|asparagus|avocados?|\bbeets?\b|peppers?\b|jalap|jalep|bok choy|broccoli|brussels|cabbage|carrots?|cauliflower|celery|chard|cilantro|collards?|\bcorn\b|cucumbers?|eggplant|garlic|ginger|greens\b|green beans?|\bkale\b|leeks?|lettuce|mushrooms?|okra|onions?|parsley|\bpeas\b|potato(?:es)?|hash browns?|pumpkins?|radish(?:es)?|spinach|squash|zucchini|tomato(?:es)?|turnips?|bamboo|chestnuts|sprouts|\blimas?\b|\byams?\b|sauerkraut|\bherbs?\b|\bsage\b|basil/', 'vegetables'],
+];
+$mpGroupOf = function (string $name) use ($mpRules, $produceNames): string {
+    $low = mb_strtolower($name);
+    foreach ($mpRules as $rule) {
+        if (preg_match($rule[0], $low)) return $rule[1];
+    }
+    // Every PLU produce item is a fruit or a vegetable, and the fruit list is
+    // the shorter one to keep complete, so produce that names no fruit is a
+    // vegetable (Bok Choy, Chard Swiss, Cilantro).
+    return isset($produceNames[$name]) ? 'vegetables' : 'other';
+};
+
+// Milk is sold by volume and its generic names say how much ("Milk Whole -
+// 1/2 Gallon", "Whole Milk - 1 Quart"), so milk, juice and the like with a size
+// in the name are weighed from it at 8.6 lb a gallon rather than booked at the
+// packaged-item guess. 0 when the name carries no size.
+function opMpVolumeLb(string $name): float {
+    return opVolumeGallons($name) * 8.6;
+}
+// The size a generic name carries, in gallons ("1/2 Gallon" 0.5, "1 Quart"
+// 0.25, "1 Pint" 0.125). 0 when the name carries no size.
+function opVolumeGallons(string $name): float {
+    if (!preg_match('/(\d+(?:\.\d+)?(?:\s*\/\s*\d+)?|half)\s*-?\s*(gal(?:lon)?s?|quarts?|qts?|pints?|pts?)\b/i', $name, $m)) return 0.0;
+    $n = strtolower($m[1]);
+    if ($n === 'half') {
+        $qty = 0.5;
+    } elseif (strpos($n, '/') !== false) {
+        [$a, $b] = array_map('floatval', explode('/', $n));
+        $qty = $b > 0 ? $a / $b : 0.0;
+    } else {
+        $qty = (float)$n;
+    }
+    $u = strtolower($m[2])[0];
+    return $qty * ($u === 'g' ? 1.0 : ($u === 'q' ? 0.25 : 0.125));
+}
+// Not food: pet food, diapers, household goods. Left out of every pound, meal,
+// item and sourcing figure; the Methodology card says how much there was. An
+// order that carried only these is still a household served.
+// Liquids: milk, juice and similar with a size in the name and no Avg Wt are
+// weighed by volume, and from here on behave like any other weighed item.
+$nonFood    = [];   // generic_name => true
+$sizedNames = [];   // generic_name => true, weighed from the size in its name
+foreach ($db->query("SELECT DISTINCT generic_name FROM scans") as $r) {
+    $n = (string)$r['generic_name'];
+    $g = $mpGroupOf($n);
+    if ($g === 'nonfood') { $nonFood[$n] = true; continue; }
+    if (isset($lbEach[$n])) continue;
+    if ($g !== 'dairy' && !preg_match('/\bmilk\b|juice|lemonade|cider|eggnog|\bwater\b|\btea\b|\bdrinks?\b/i', $n)) continue;
+    $v = opMpVolumeLb($n);
+    if ($v > 0) { $lbEach[$n] = $v; $sizedNames[$n] = true; }
+}
+
 $proteinLbEach = [];   // generic_name => avg lb per piece
 $proteinGroup  = [];   // generic_name => 'Chicken' | 'Turkey' | 'Fish' | ...
 foreach ($lbEach as $name => $lbPerEach) {
+    if (isset($nonFood[$name])) continue;                 // rabbit food is not rabbit
     $low  = mb_strtolower($name);
     if (strpos($low, 'can') !== false) continue;          // canned / cannellini: not fresh
     // Label by the meat, not the recipe.
@@ -285,14 +390,10 @@ foreach ($lbEach as $name => $lbPerEach) {
 // The three maps below partition $lbEach: protein first, then produce, then
 // everything else. They are disjoint by construction, so an item can never be
 // counted under two of them and the SQL needs no cross-checks.
-$produceNames = [];
-foreach ($db->query("SELECT DISTINCT generic_name FROM produce_lookup") as $r) {
-    $produceNames[(string)$r['generic_name']] = true;
-}
 $produceLbEach  = [];   // produce sold by the piece  —  green bar
 $packagedLbEach = [];   // packaged goods with a weight  —  brown bar
 foreach ($lbEach as $n => $w) {
-    if (isset($proteinLbEach[$n]))  continue;
+    if (isset($proteinLbEach[$n]) || isset($nonFood[$n])) continue;
     if (isset($produceNames[$n])) { $produceLbEach[$n]  = $w; }
     else                          { $packagedLbEach[$n] = $w; }
 }
@@ -317,6 +418,11 @@ $opImpactWeightSql = function (array $map) use ($db) {
 [$protIsSql, $protLbEachSql] = $opImpactWeightSql($proteinLbEach);
 [$prodIsSql, $prodLbEachSql] = $opImpactWeightSql($produceLbEach);
 [$pkgIsSql,  $pkgLbEachSql]  = $opImpactWeightSql($packagedLbEach);
+// Non-food, at its Avg Wt or the packaged-item guess: only for the Methodology
+// card's statement of what was left out.
+$nonFoodLbEach = [];
+foreach ($nonFood as $n => $_) $nonFoodLbEach[$n] = $lbEach[$n] ?? $lbPerItem;
+[$nfIsSql, $nfLbEachSql] = $opImpactWeightSql($nonFoodLbEach);
 
 // ── openpantry.db: one row per order that moved food ──────────────────────
 // Weighed produce carries its pounds in weight_lbs and a filler quantity of 1,
@@ -336,9 +442,9 @@ $orderSql = "
         CAST(strftime('%w', o.started_at) AS INTEGER)                   AS dow,
         o.note                                                          AS note,
         ($channelCase)                                                  AS channel,
-        SUM(CASE WHEN $protIsSql OR $prodIsSql OR $pkgIsSql THEN 0
+        SUM(CASE WHEN $protIsSql OR $prodIsSql OR $pkgIsSql OR $nfIsSql THEN 0
                  WHEN s.kind = 'produce' THEN 0 ELSE s.quantity END)    AS each_qty,
-        SUM(CASE WHEN $protIsSql THEN 0
+        SUM(CASE WHEN $protIsSql OR $nfIsSql THEN 0
                  WHEN s.kind = 'produce' THEN COALESCE(s.weight_lbs, 0)
                  ELSE 0 END)                                            AS lbs,
         SUM(CASE WHEN $prodIsSql AND s.kind <> 'produce'
@@ -355,6 +461,10 @@ $orderSql = "
                  ELSE 0 END)                                            AS prot_lbs,
         SUM(CASE WHEN $protIsSql AND s.kind <> 'produce'
                  THEN s.quantity ELSE 0 END)                            AS prot_qty,
+        SUM(CASE WHEN $nfIsSql THEN
+                      CASE WHEN s.kind = 'produce' THEN COALESCE(s.weight_lbs, 0)
+                           ELSE s.quantity * ($nfLbEachSql) END
+                 ELSE 0 END)                                            AS nf_lbs,
         COUNT(s.id)                                                     AS scans
     FROM orders o
     JOIN scans s ON s.order_id = o.id
@@ -375,6 +485,7 @@ $totProdLbs  = 0.0;   // produce sold by the piece, at each item's own Avg Wt
 $totProdQty  = 0;
 $totPkgLbs   = 0.0;   // packaged goods with an Avg Wt, at that weight
 $totPkgQty   = 0;
+$totNonFoodLbs = 0.0; // pet food, diapers, household goods: in no other total
 $totScans    = 0;
 
 // Per-month and per-channel rollups, all zero-filled up front so the chart
@@ -451,6 +562,7 @@ foreach ($orderRows as $r) {
     $totPkgQty  += (int)$r['pkg_qty'];
     $totProtLbs += $pl;
     $totProtQty += (int)$r['prot_qty'];
+    $totNonFoodLbs += (float)$r['nf_lbs'];
     $totScans   += (int)$r['scans'];
 
     if (isset($monthIndex[$m])) {
@@ -486,7 +598,7 @@ foreach ($orderRows as $r) {
 // rows above, so a day is counted once no matter how many stations were open.
 $dayStmt = $db->prepare(
     "SELECT COUNT(DISTINCT date(s.scanned_at)) AS days,
-            COUNT(DISTINCT s.generic_name)     AS items
+            COUNT(DISTINCT CASE WHEN $nfIsSql THEN NULL ELSE s.generic_name END) AS items
      FROM scans s$typeJoin WHERE s.scanned_at >= :rs AND s.scanned_at <= :re$typeSql"
 );
 $dayStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
@@ -560,6 +672,7 @@ $topStmt->execute([':rs' => $rangeStart, ':re' => $rangeEnd] + $typeParams);
 $topRows = [];
 foreach ($topStmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
     $name = (string)$r['generic_name'];
+    if (isset($nonFood[$name])) continue;
     $each = (int)$r['each_qty'];
     $lbs  = (float)$r['lbs'];
     // Any item with an Avg Wt converts at it, exactly as in the rollups above;
@@ -794,14 +907,14 @@ $clientTotal  = (int)($clientRow['total'] ?? 0);
 $clientActive = (int)($clientRow['active'] ?? 0);
 $clientPeople = (int)($clientRow['adults'] ?? 0) + (int)($clientRow['children'] ?? 0);
 
-// ── picklist.db: counter requests and how much of them got filled ─────────
+// ── picklist.db: counter requests ─────────────────────────────────────────
 // Optional section: a site running FoodScan without PantryPrep has no
 // picklist.db, and picklistDB() returns null rather than fataling. An Order
 // Type filter without Pantry leaves it out the same way (see $includeCounter).
 $pdb = $includeCounter ? picklistDB() : null;
 $hasPicklist = false;
 $reqOrders = 0; $reqHouseholds = 0; $reqAdults = 0; $reqKids = 0;
-$reqUnits = 0; $reqFilled = 0;
+$reqUnits = 0;
 $mReqOrders = array_fill_keys($months, 0);
 $mReqAdults = array_fill_keys($months, 0);
 $mReqKids   = array_fill_keys($months, 0);
@@ -811,20 +924,19 @@ if ($pdb !== null) {
     try {
         // NOTE ON TIME: picklist orders.created_at is written by SQLite's
         // CURRENT_TIMESTAMP, which is UTC, while openpantry timestamps are
-        // Eastern (PHP writes them). At month granularity the difference only
-        // moves late-evening orders across a month boundary, so the existing
-        // convention from menucounter/reports/orders_listing.php — compare the stored
-        // date directly — is kept rather than applying a DST-fragile offset.
+        // Eastern (PHP writes them). The report's days are turned into a UTC
+        // range, and each order's month is read back in Eastern time.
+        $utcRange = array_combine([':ds', ':de'], fsEasternDaysUtc($dateStart, $dateEnd));
         $q = $pdb->prepare("
             SELECT o.id                              AS oid,
                    LOWER(TRIM(o.name))               AS household,
                    COALESCE(o.adults, 0)             AS adults,
                    COALESCE(o.children, 0)           AS children,
-                   strftime('%Y-%m', o.created_at)   AS month
+                   o.created_at                      AS created_at
             FROM orders o
-            WHERE DATE(o.created_at) BETWEEN :ds AND :de
+            WHERE o.created_at >= :ds AND o.created_at < :de
         ");
-        $q->execute([':ds' => $dateStart, ':de' => $dateEnd]);
+        $q->execute($utcRange);
         $seen = [];
         foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $reqOrders++;
@@ -835,7 +947,7 @@ if ($pdb !== null) {
             // displayed or stored anywhere on this page.
             $h = (string)$r['household'];
             if ($h !== '' && !isset($seen[$h])) { $seen[$h] = true; $reqHouseholds++; }
-            $m = (string)$r['month'];
+            $m = fsUtcToEastern((string)$r['created_at'], 'Y-m');
             if (isset($monthIndex[$m])) {
                 $mReqOrders[$m]++;
                 $mReqAdults[$m] += $a;
@@ -845,7 +957,9 @@ if ($pdb !== null) {
 
         // order_items holds one row per unit requested (submit_order.php inserts
         // family_factor × household size rows per item), so COUNT(*) is units
-        // requested and SUM(completed) is units actually handed over. Item and
+        // requested. No fill rate is reported: the counter screen completes an
+        // order only once every line is ticked or removed, and a removed line is
+        // deleted, so a share filled would always read 100%. Item and
         // category names come from the live config row when the request is
         // still linked to one, so a renamed item reports under its current name.
         // Grouped by position: both tables have category and item_name
@@ -854,25 +968,22 @@ if ($pdb !== null) {
         $cq = $pdb->prepare("
             SELECT COALESCE(ci.category,  oi.category)  AS category,
                    COALESCE(ci.item_name, oi.item_name) AS item_name,
-                   COUNT(*)                             AS requested,
-                   COALESCE(SUM(oi.completed), 0)       AS filled
+                   COUNT(*)                             AS requested
             FROM order_items oi
             JOIN orders o ON o.id = oi.order_id
             LEFT JOIN config_items ci ON ci.id = oi.config_item_id
-            WHERE DATE(o.created_at) BETWEEN :ds AND :de
+            WHERE o.created_at >= :ds AND o.created_at < :de
             GROUP BY 1, 2
             ORDER BY requested DESC
         ");
-        $cq->execute([':ds' => $dateStart, ':de' => $dateEnd]);
+        $cq->execute($utcRange);
         $byCat = [];
         foreach ($cq->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $c = (string)$r['category'];
-            if (!isset($byCat[$c])) $byCat[$c] = ['category' => $c, 'requested' => 0, 'filled' => 0, 'items' => 0];
+            if (!isset($byCat[$c])) $byCat[$c] = ['category' => $c, 'requested' => 0, 'items' => 0];
             $byCat[$c]['requested'] += (int)$r['requested'];
-            $byCat[$c]['filled']    += (int)$r['filled'];
             $byCat[$c]['items']     += 1;
             $reqUnits  += (int)$r['requested'];
-            $reqFilled += (int)$r['filled'];
         }
         uasort($byCat, function ($a, $b) { return $b['requested'] <=> $a['requested']; });
         $catRows = array_values($byCat);
@@ -883,7 +994,6 @@ if ($pdb !== null) {
         $hasPicklist = false;
     }
 }
-$fillPct = $reqUnits > 0 ? round(100 * $reqFilled / $reqUnits) : 0;
 
 // ── The plate: the average order against USDA MyPlate ────────────────────
 // The one card on the page about the *shape* of an order rather than its
@@ -923,95 +1033,12 @@ $mpOff = [
     'other'  => 'Not yet sorted',
 ];
 
-// Food groups by generic name, first match wins. Names put the food anywhere
-// ("Canned Corn", "Corn Flakes Cereal", "Popcorn"), so order carries most of
-// the logic: snack foods and sweets come first, so Butter Crackers, Peanut
-// Butter Cookies and Chocolate Chips are snacks whatever else they name;
-// breads come before the sugars and meats that name a bun's use (Honey Wheat
-// Bread, Hot Dog Buns), fats/sugars/drinks before the foods they are made from
-// (Strawberry Jam, Chicken Broth), mixed dishes
-// before their ingredients (Chicken Noodle Soup), and grains before the fruit
-// that flavours a cereal (Raisin Bran). The short list of overrides up top is
-// the handful of names a later, broader rule would misfile. The standard
-// food-group rules (USDA's, which the plate guides follow) decide the edge cases: butter, cream cheese and sour cream are
-// fats, not dairy; almond, oat and rice milk are not dairy; eggs, beans, nuts
-// and seeds are protein; 100% juice is fruit.
-$mpMeatRe = '/\b(?:' . implode('|', array_map(function ($w) { return preg_quote($w, '/'); },
-            array_keys($proteinMap))) . ')(?:e?s)?\b|fish|\b(?:' . implode('|', $fishSpecies) . ')(?:e?s)?\b/';
-$mpRules = [
-    ['/\b(?:cat|pet|bird)s?\b|(?<!hot )\bdogs?\b|rabbit food|litter|diapers?|wipes|tampons?|\bpads\b|detergent|soap|tissues?|towels?|toilet|tooth|mouth ?wash|shaving|lotion|shampoo|deodorant|razors?|jeans|socks/', 'nonfood'],
-    // Snack foods and highly processed sweets, by the words their names use.
-    // The look-behinds keep out the few that only share a word: English
-    // muffins are bread, apple chips dried fruit, fish cakes protein.
-    ['/snacks?\b|(?<!apple |banana )chips|popcorn(?! seasoning)|pretzels?|crisps|puffs|crackers?|'
-     . 'cookies?|brownies?|(?<!fish |crab )\bcakes?\b|cupcakes?|cheesecake|pastr(?:y|ies)|croissants?|danish|donuts?|doughnuts?|'
-     . 'cinnamon rolls?|turnovers?|\bpies?\b|strudel|eclairs?|(?<!english )muffins?|toaster|'
-     . 'candy|candies|chocolate(?! milk)|marshmallows?|jelly beans|gumm(?:y|ies)|licorice|lollipops?|fudge|frosting|icing|'
-     . 'pudding|gelatin|dessert|wafers|ginger snaps|\bbars?\b|\bsweets\b/', 'snacks'],
-    ['/peanut butter|butter beans/', 'protein'],
-    ['/\b(?:mac|macaroni|shells) (?:and|&) cheese\b|egg noodles/', 'grains'],
-    ['/100% juice|apple ?sauce|\b(?:apple|banana) chips\b/', 'fruits'],
-    ['/\b(?:vegetable|tomato) juice\b|\b(?:pasta|tomato|marinara|spaghetti|pizza) sauce\b|salad greens|spring mix|mustard greens|sugar snap|snap peas?|bean sprouts|chili peppers?/', 'vegetables'],
-    ['/\b(?:almond|oat|rice|coconut|cashew) milk\b|\b(?:lemon|lime) juice\b/', 'extras'],
-    ['/\b(?:breads?|buns?|rolls?|bagels?|biscuits?|muffins?|tortillas?|pitas?|waffles?)\b/', 'grains'],
-    ['/\bbutter\b|\boils?\b|spreads?\b|cooking spray|margarine|shortening|\blard\b|mayo|cream cheese|sour cream|creamer|whipped|ice cream|'
-     . 'sugar|syrup|\bhoney\b|\bjams?\b|jelly|preserves|\bdip\b|'
-     . 'coffee|\btea\b|(?:sparkling|spring|bottled|mineral|seltzer|drinking) water|soda|lemonade|drinks?|punch|beverages?|bloody mary|'
-     . 'ketchup|mustard|relish|sauce|dressing|vinaigrette|vinegar|\bsalt\b|seasoning|spices?|black pepper|grinder|pickle[ds]?|olives?|broth|bouillon|gravy|miso|powder|recipe mix|soup mix|extract|yeast/', 'extras'],
-    ['/soups?\b|chowder|\bstew\b|\bchili\b|sandwich|\bkits?\b|curry|\bbowls?\b|salad|dumplings?|pizza|burritos?|entrees?|\bmeals?\b/', 'mixed'],
-    ['/\bmilk\b|buttermilk|cheese\b|yogurt|kefir/', 'dairy'],
-    [$mpMeatRe, 'protein'],
-    ['/\beggs?\b|hot dogs?|sausages?|bratwurst|kielbasa|bologna|liverwurst|salami|pepperoni|jerky|steaks?\b|hamburgers?|burgers?|patties|meatballs?|'
-     . '(?<!green |string |wax )\bbeans?\b|lentils?|chick ?peas?|garbanzo|black[- ]eyed peas|split peas|hummus|tofu|tempeh|'
-     . '\bnuts?\b|almonds?|pistachios?|cashews?|peanuts?|walnuts?|pecans?|seeds\b|clams?|shrimp|\bcrab\b|oysters?|mussels?|scallops?|lobster/', 'protein'],
-    ['/cereal|\boats?\b|oatmeal|granola|flour|masa|pasta|macaroni|noodles?|spaghetti|rotini|penne|fettuccine|linguine|lasagna|ramen|\brice\b|barley|quinoa|couscous|bulgur|grits|polenta|matzos?|taco shells|stuffing|croutons|pancake|baking mix/', 'grains'],
-    ['/fruits?\b|juice|berr(?:y|ies)\b|apples?\b|apricots?|bananas?|cherr(?:y|ies)|clementines?|grapes?\b|grapefruit|kiwi|\blemons?\b|\blimes?\b|mangos?|mangoes|\bmelons?|watermelons?|cant[ae]loupe|honeydew|nectarines?|oranges?|mandarins?|tangerines?|peach(?:es)?\b|pears?\b|pineapples?|plums?\b|prunes?|raisins?|\bdates\b|\bfigs?\b|papaya|pomegranates?/', 'fruits'],
-    ['/vegetables?|veggies?|artichokes?|asparagus|avocados?|\bbeets?\b|peppers?\b|jalap|jalep|bok choy|broccoli|brussels|cabbage|carrots?|cauliflower|celery|chard|cilantro|collards?|\bcorn\b|cucumbers?|eggplant|garlic|ginger|greens\b|green beans?|\bkale\b|leeks?|lettuce|mushrooms?|okra|onions?|parsley|\bpeas\b|potato(?:es)?|hash browns?|pumpkins?|radish(?:es)?|spinach|squash|zucchini|tomato(?:es)?|turnips?|bamboo|chestnuts|sprouts|\blimas?\b|\byams?\b|sauerkraut|\bherbs?\b|\bsage\b|basil/', 'vegetables'],
-];
-$mpGroupOf = function (string $name) use ($mpRules, $produceNames): string {
-    $low = mb_strtolower($name);
-    foreach ($mpRules as $rule) {
-        if (preg_match($rule[0], $low)) return $rule[1];
-    }
-    // Every PLU produce item is a fruit or a vegetable, and the fruit list is
-    // the shorter one to keep complete, so produce that names no fruit is a
-    // vegetable (Bok Choy, Chard Swiss, Cilantro).
-    return isset($produceNames[$name]) ? 'vegetables' : 'other';
-};
-
-// Milk is sold by volume and its generic names say how much ("Milk Whole -
-// 1/2 Gallon", "Whole Milk - 1 Quart"), so a dairy item with a size in its
-// name is weighed from it at 8.6 lb a gallon rather than booked at the
-// packaged-item guess. 0 when the name carries no size.
-function opMpVolumeLb(string $name): float {
-    return opVolumeGallons($name) * 8.6;
-}
-// The size a generic name carries, in gallons ("1/2 Gallon" 0.5, "1 Quart"
-// 0.25, "1 Pint" 0.125). 0 when the name carries no size.
-function opVolumeGallons(string $name): float {
-    if (!preg_match('/(\d+(?:\.\d+)?(?:\s*\/\s*\d+)?|half)\s*-?\s*(gal(?:lon)?s?|quarts?|qts?|pints?|pts?)\b/i', $name, $m)) return 0.0;
-    $n = strtolower($m[1]);
-    if ($n === 'half') {
-        $qty = 0.5;
-    } elseif (strpos($n, '/') !== false) {
-        [$a, $b] = array_map('floatval', explode('/', $n));
-        $qty = $b > 0 ? $a / $b : 0.0;
-    } else {
-        $qty = (float)$n;
-    }
-    $u = strtolower($m[2])[0];
-    return $qty * ($u === 'g' ? 1.0 : ($u === 'q' ? 0.25 : 0.125));
-}
-// Pounds for one counted unit, by the same rules as the rest of the page: an
-// Avg Wt from Inventory wins, then (for dairy) the size in the name, and only
-// then the operator's packaged-item assumption.
-$mpLbEach = function (string $name, string $group) use ($lbEach, $lbPerItem): float {
-    if (isset($lbEach[$name])) return $lbEach[$name];
-    if ($group === 'dairy') {
-        $v = opMpVolumeLb($name);
-        if ($v > 0) return $v;
-    }
-    return $lbPerItem;
+// The groups themselves — $mpGroupOf and its name rules — are defined at the
+// top of the page, beside the weights, because non-food is left out everywhere.
+//
+// Pounds for one counted unit: $lbEach, the same weights as the rest of the page.
+$mpLbEach = function (string $name) use ($lbEach, $lbPerItem): float {
+    return $lbEach[$name] ?? $lbPerItem;
 };
 // ── The average order: scanned baskets only ──
 // Items on the PantryPrep counter form (eggs, cheese, butter, frozen meat,
@@ -1068,7 +1095,7 @@ if ($totOrders > 0) {
         $group = $mpGroupOfC($name);
         if ($group === 'nonfood') continue;
         if (isset($produceNames[$name]) && !isset($lbEach[$name])) $mpNoWtPieces += $each;
-        $mpAdd($r['oid'], $group, $name, (float)$r['lbs'] + $each * $mpLbEach($name, $group), $totOrders);
+        $mpAdd($r['oid'], $group, $name, (float)$r['lbs'] + $each * $mpLbEach($name), $totOrders);
     }
 }
 
@@ -1276,10 +1303,10 @@ if ($hasPicklist) {
         $q = $pdb->prepare("
             SELECT COUNT(*) AS n, SUM(COALESCE(adults, 0)) AS a, SUM(COALESCE(children, 0)) AS c
             FROM orders
-            WHERE DATE(created_at) BETWEEN :ds AND :de
+            WHERE created_at >= :ds AND created_at < :de
               AND COALESCE(adults, 0) + COALESCE(children, 0) > 0
         ");
-        $q->execute([':ds' => $dateStart, ':de' => $dateEnd]);
+        $q->execute($utcRange);
         $r = $q->fetch(PDO::FETCH_ASSOC) ?: [];
         $hhOrders = (int)($r['n'] ?? 0);
         if ($hhOrders > 0) {
@@ -1881,8 +1908,6 @@ renderNav('impact');
   .pill.packaged { background: var(--brown); }
   .pill.protein  { background: #A2453C; }
   .total-row td { font-weight:700; background:var(--cat-bg); border-top:2px solid var(--border); }
-  .meter { height:9px; border-radius:5px; background:var(--cat-bg); overflow:hidden; min-width:70px; }
-  .meter > span { display:block; height:100%; background:var(--green); border-radius:5px; }
   .note-list { font-size:.82rem; color:#666; line-height:1.6; padding-left:18px; }
   .note-list li { margin-bottom:6px; }
   /* Plate pair: the two plates share one viewBox, so equal widths mean
@@ -2086,7 +2111,8 @@ renderNav('impact');
       <strong>fresh &amp; frozen protein</strong>, and <strong>packaged
       goods</strong>. Every item with an <strong>Avg Wt (lb ea)</strong> on the
       Inventory page is converted at that weight; only items with no weight on
-      record fall back to <?= htmlspecialchars((string)$lbPerItem) ?> lb each.
+      record fall back to <?= htmlspecialchars((string)$lbPerItem) ?> lb each. Milk and juice
+      are weighed by carton size; pet food and other non-food is left out.
       The three are mutually exclusive, so nothing is counted twice. The line is households
       served, on its own axis &mdash; when it tracks the bars, each household is
       getting a steady amount rather than a shrinking share.
@@ -2521,36 +2547,25 @@ renderNav('impact');
 
   <?php if ($hasPicklist && ($reqOrders > 0 || $reqUnits > 0)): ?>
   <div class="card">
-    <h2>📝 Counter Requests &amp; Fill Rate <span style="font-weight:400; text-transform:none; color:#999; font-size:.8rem;">— from picklist.db</span></h2>
+    <h2>📝 Counter Requests <span style="font-weight:400; text-transform:none; color:#999; font-size:.8rem;">— from picklist.db</span></h2>
     <p class="lede" style="margin-bottom:14px;">
-      What households asked for at the order counter, and how much of it the
-      pantry was able to hand over. Each requested <em>unit</em> is one row, so the
-      fill rate is measured in actual goods, not in checkboxes. This is a separate
-      flow from the scanned distribution above and is never added to it.
+      What households asked for at the order counter. Units are counted after staff
+      finish the request, so anything they removed because it was out of stock is
+      not in them. This is a separate flow from the scanned distribution above and
+      is never added to it.
     </p>
     <div class="stat-grid">
       <div class="stat"><div class="v"><?= opN($reqOrders) ?></div><div class="k">Requests</div></div>
-      <div class="stat"><div class="v"><?= opN($reqHouseholds) ?></div><div class="k">Unique Households</div></div>
+      <div class="stat"><div class="v"><?= opN($reqHouseholds) ?></div><div class="k">Different Names Given</div></div>
       <div class="stat"><div class="v"><?= opN($reqAdults) ?></div><div class="k">Adults (person-visits)</div></div>
       <div class="stat"><div class="v"><?= opN($reqKids) ?></div><div class="k">Children (person-visits)</div></div>
       <div class="stat"><div class="v"><?= opN($reqUnits) ?></div><div class="k">Units Requested</div></div>
-      <div class="stat"><div class="v"><?= $fillPct ?>%</div><div class="k">Fill Rate</div></div>
     </div>
   </div>
 
-  <div class="two-up" style="margin-bottom:20px;">
-    <div class="card">
-      <h2>🧺 What Households Ask For</h2>
-      <div class="chart-wrap" style="height:300px;"><canvas id="catChart"></canvas></div>
-    </div>
-    <div class="card">
-      <h2>✅ Fill Rate by Category</h2>
-      <p class="lede" style="margin-bottom:10px;">
-        Share of requested units actually filled. A persistently low bar is the
-        category where more supply would do the most good.
-      </p>
-      <div class="chart-wrap" style="height:300px;"><canvas id="fillChart"></canvas></div>
-    </div>
+  <div class="card">
+    <h2>🧺 What Households Ask For</h2>
+    <div class="chart-wrap" style="height:300px;"><canvas id="catChart"></canvas></div>
   </div>
 
   <div class="card">
@@ -2702,24 +2717,14 @@ renderNav('impact');
           <th>Category</th>
           <th class="num">Distinct Items</th>
           <th class="num">Units Requested</th>
-          <th class="num">Units Filled</th>
-          <th>Fill Rate</th>
         </tr>
       </thead>
       <tbody>
-        <?php foreach ($catRows as $r):
-          $pct = $r['requested'] > 0 ? round(100 * $r['filled'] / $r['requested']) : 0; ?>
+        <?php foreach ($catRows as $r): ?>
         <tr>
           <td><?= htmlspecialchars($r['category']) ?></td>
           <td class="num"><?= opN($r['items']) ?></td>
           <td class="num"><?= opN($r['requested']) ?></td>
-          <td class="num"><?= opN($r['filled']) ?></td>
-          <td>
-            <div style="display:flex; align-items:center; gap:8px;">
-              <div class="meter" style="flex:1;"><span style="width:<?= $pct ?>%;"></span></div>
-              <strong style="color:var(--brown); font-size:.85rem;"><?= $pct ?>%</strong>
-            </div>
-          </td>
         </tr>
         <?php endforeach; ?>
       </tbody>
@@ -2727,8 +2732,6 @@ renderNav('impact');
         <tr class="total-row">
           <td colspan="2">All Categories</td>
           <td class="num"><?= opN($reqUnits) ?></td>
-          <td class="num"><?= opN($reqFilled) ?></td>
-          <td><?= $fillPct ?>%</td>
         </tr>
       </tfoot>
     </table>
@@ -2740,7 +2743,7 @@ renderNav('impact');
     <ul class="note-list">
       <li><strong>Two databases, kept apart.</strong> Distribution figures come from
         <code>openpantry.db</code> (orders + scans &mdash; food that left the building).
-        Request and fill-rate figures come from <code>picklist.db</code> (the PantryPrep
+        Request figures come from <code>picklist.db</code> (the PantryPrep
         counter order form). They are different flows and are never summed together.</li>
       <li><strong>Pounds are part measured, part estimated.</strong>
         <?= opN($totWeighed) ?> lb of produce actually crossed a scale. A further
@@ -2748,14 +2751,18 @@ renderNav('impact');
         (<?= opN($totProdLbs) ?> lb) were counted and converted at each item's own
         Avg Wt from the Inventory page; the two together are the produce figure
         shown everywhere on this page. Another <?= opN($totPkgQty) ?> packaged
-        items (<?= opN($totPkgLbs) ?> lb) likewise carry an Avg Wt and convert at
-        it. Only the remaining
+        items (<?= opN($totPkgLbs) ?> lb) convert at their own Avg Wt or, for milk and
+        juice with a carton size in the name, at 8.6 lb a gallon. Only the remaining
         <?= opN($totEach) ?> items have no per-piece weight on record; those are
         converted at
         <strong><?= htmlspecialchars((string)$lbPerItem) ?> lb each</strong>. Change that
         figure at the top of the page and every estimate that still depends on it
         follows &mdash; setting an Avg Wt on the Inventory page is what takes an
         item off that assumption for good.</li>
+      <li><strong>Only food is counted.</strong> Pet food, diapers and household goods
+        &mdash; <?= opN($totNonFoodLbs) ?> lb in this period &mdash; are left out of the
+        pounds, meals, item and sourcing figures. They are recognised by name. An order
+        that carried only these still counts as a household served.</li>
       <li><strong>Fresh and frozen protein is weighed at its own Avg Wt.</strong>
         <?= opN($totProtQty) ?> pieces of meat and fish
         (<?= opN($totProtLbs) ?> lb, <?= opPct($totProtLbs, $estLbs) ?> of the
@@ -2801,7 +2808,7 @@ renderNav('impact');
         are typical figures, not each product's label, so a share is close rather than
         exact. The pounds behind them are weighed
         the same way as the rest of this page &mdash; produce at its scale weight, or its
-        Avg Wt when sold by the piece; milk from the size in its generic name at 8.6 lb a
+        Avg Wt when sold by the piece; milk and juice from the size in the generic name at 8.6 lb a
         gallon; everything else at its Avg Wt, or
         <?= htmlspecialchars((string)$lbPerItem) ?> lb each with none on record. The
         average order is the average scanned basket (<?= opN($totOrders) ?> orders). Items
@@ -2838,8 +2845,10 @@ renderNav('impact');
         <strong><?= htmlspecialchars((string)$lbPerMeal) ?> lb per meal</strong>
         (1.2 lb is the Feeding America convention). No one counts meals directly.</li>
       <li><strong>"Households served" means service events, not distinct families.</strong>
-        A household that visits weekly is counted each visit. Only the counter-request
-        section reports distinct households, and only for the requests it covers.</li>
+        A household that visits weekly is counted each visit. The counter-request
+        section shows how many different names were given, which is only a rough guide to
+        distinct households: many are a first name alone, so two families can share one
+        and one family can appear under several.</li>
       <li><strong>People reached is a floor.</strong> Household size is recorded only for
         home deliveries and counter requests; in-pantry shopping and event orders carry no
         household count, so real reach is higher than the figure shown.</li>
@@ -2877,7 +2886,7 @@ renderNav('impact');
       <li><strong>No personal information appears in this report.</strong> Order rows never
         store client names or addresses; delivery notes carry only a client number and a
         household size. Household names in <code>picklist.db</code> are read solely to count
-        distinct households and are never displayed.</li>
+        the different names given and are never displayed.</li>
     </ul>
   </div>
 
@@ -3170,8 +3179,6 @@ renderNav('impact');
         return [
             'category'  => $r['category'],
             'requested' => (int)$r['requested'],
-            'filled'    => (int)$r['filled'],
-            'pct'       => $r['requested'] > 0 ? round(100 * $r['filled'] / $r['requested']) : 0,
         ];
     }, $catRows)) ?>;
     // Categories are pantry-defined and open-ended, so the wheel is generated
@@ -3191,32 +3198,6 @@ renderNav('impact');
         plugins:{
           legend:{ position:'bottom', labels:{ boxWidth:12 } },
           tooltip:{ callbacks:{ label: function (c) { return c.label + ': ' + c.raw.toLocaleString() + ' units requested'; } } }
-        }
-      }
-    });
-
-    new Chart(document.getElementById('fillChart'), {
-      type:'bar',
-      data:{
-        labels: cats.map(function (c) { return c.category; }),
-        datasets:[{ label:'Fill rate %', data: cats.map(function (c) { return c.pct; }),
-                    backgroundColor: cats.map(function (c) {
-                      return c.pct >= 90 ? GREEN : (c.pct >= 70 ? '#C7902B' : '#b1452a');
-                    }), borderRadius:4 }]
-      },
-      options:{
-        indexAxis:'y', responsive:true, maintainAspectRatio:false,
-        plugins:{
-          legend:{ display:false },
-          tooltip:{ callbacks:{ label: function (c) {
-            var r = cats[c.dataIndex];
-            return r.pct + '% — ' + r.filled.toLocaleString() + ' of ' + r.requested.toLocaleString() + ' units';
-          } } }
-        },
-        scales:{
-          x:{ beginAtZero:true, max:100, grid:{ color:GRID },
-              ticks:{ callback: function (v) { return v + '%'; } } },
-          y:{ grid:{ display:false } }
         }
       }
     });

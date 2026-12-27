@@ -234,7 +234,13 @@ function op_mail_via_smtp(array $recipients, string $subject, string $body,
         $cmd($msg . "\r\n.", 250);
     }
 
-    $cmd('QUIT', [221]);                             // best-effort; ignore code
+    // The server took the message (or refused it) above, and that is the result.
+    // QUIT is only a courtesy: a server that hangs up without a proper goodbye
+    // has still accepted the mail, so its reply must not count as a failure.
+    if ($err === null) {
+        @fwrite($fp, "QUIT\r\n");
+        @$read();
+    }
     fclose($fp);
 
     return $err === null

@@ -169,14 +169,36 @@ function classifyBarcode(string $code): string {
 // conflict for the same reason the other inserts here use it: two stations can
 // reach this line for the same new UPC at once -- and, more importantly, a real
 // name written in between must never be overwritten by a placeholder.
-function nameUPCUnidentified(string $cacheKey, ?string $brand = null): void {
+//
+// $retry: Open Food Facts could not be asked (down, timed out, rate-limited), so
+// nobody has said the UPC is unknown. The row is marked OFF_RETRY_SOURCE and a
+// later scan asks again; see offRetryDue(). The one conflict that does write is
+// that mark changing: a fresh attempt restarts its clock or settles the answer.
+function nameUPCUnidentified(string $cacheKey, ?string $brand = null, bool $retry = false): void {
     getDB()->prepare(
         "INSERT INTO upc_lookup (upc, brand_name, generic_name, source, created_at)
-         VALUES (?, ?, ?, 'unidentified', ?)
-         ON CONFLICT(upc) DO NOTHING"
-    )->execute([$cacheKey, $brand ?? '', UNIDENTIFIED_NAME, now()]);
+         VALUES (:u, :b, :g, :s, :t)
+         ON CONFLICT(upc) DO UPDATE SET source = excluded.source, updated_at = excluded.created_at
+             WHERE upc_lookup.generic_name = :g AND upc_lookup.source = :r"
+    )->execute([':u' => $cacheKey, ':b' => $brand ?? '', ':g' => UNIDENTIFIED_NAME,
+                ':s' => $retry ? OFF_RETRY_SOURCE : 'unidentified', ':t' => now(),
+                ':r' => OFF_RETRY_SOURCE]);
     // It has a upc_lookup row now, so there is no miss left to remember.
     forgetUnidentifiedUPC($cacheKey);
+}
+
+// upc_lookup.source for a placeholder written while Open Food Facts was
+// unreachable, and how long to leave it before asking again. The wait matters
+// because one scan looks the UPC up twice (lookup, then record), and each
+// attempt during an outage can hold the station for six seconds.
+const OFF_RETRY_SOURCE  = 'unidentified-retry';
+const OFF_RETRY_SECONDS = 60;
+
+// Is this upc_lookup row such a placeholder, with its wait over?
+function offRetryDue(array $row): bool {
+    if ($row['generic_name'] !== UNIDENTIFIED_NAME || $row['source'] !== OFF_RETRY_SOURCE) return false;
+    $last = strtotime((string)($row['updated_at'] ?: $row['created_at']));
+    return $last === false || abs(time() - $last) >= OFF_RETRY_SECONDS;
 }
 
 // The answer a station gets for a UPC carrying the placeholder, switch on:
@@ -299,7 +321,9 @@ function lookupBarcode(string $code): array {
     // whether an Open Food Facts miss does.
     $ignoreUnknown = (setting('ignore_unknown_items', '0') ?? '0') === '1';
 
-    $stmt = $db->prepare('SELECT brand_name, generic_name, recalled FROM upc_lookup WHERE upc = ?');
+    $stmt = $db->prepare(
+        'SELECT brand_name, generic_name, recalled, source, created_at, updated_at
+           FROM upc_lookup WHERE upc = ?');
     $stmt->execute([$code]);
     $row = $stmt->fetch();
     // A no-barcode key exists only as its Lookup Tables row. Gone from there
@@ -355,17 +379,21 @@ function lookupBarcode(string $code): array {
             if ($matchedKey !== null) $res['store_key'] = $matchedKey;
             return $res;
         }
-        $res = [
-            'ok' => true, 'kind' => 'packaged', 'barcode' => $code,
-            'generic_name' => $row['generic_name'], 'brand_name' => $row['brand_name'],
-            'source' => 'cache', 'needs_weight' => false,
-        ];
-        if ($matchedKey !== null) $res['store_key'] = $matchedKey;
-        // Switch on and the cached name IS the placeholder: flag it, so the
-        // station's banner reads the same whether this is the first package of
-        // an unlisted case or the fortieth.
-        if ($row['generic_name'] === UNIDENTIFIED_NAME) $res['unidentified'] = true;
-        return $res;
+        // A placeholder left by an Open Food Facts outage isn't an answer yet:
+        // fall through and ask again.
+        if (!offRetryDue($row)) {
+            $res = [
+                'ok' => true, 'kind' => 'packaged', 'barcode' => $code,
+                'generic_name' => $row['generic_name'], 'brand_name' => $row['brand_name'],
+                'source' => 'cache', 'needs_weight' => false,
+            ];
+            if ($matchedKey !== null) $res['store_key'] = $matchedKey;
+            // Switch on and the cached name IS the placeholder: flag it, so the
+            // station's banner reads the same whether this is the first package of
+            // an unlisted case or the fortieth.
+            if ($row['generic_name'] === UNIDENTIFIED_NAME) $res['unidentified'] = true;
+            return $res;
+        }
     }
 
     // Store-printed labels stop here. Open Food Facts cannot know this code —
@@ -421,13 +449,19 @@ function lookupBarcode(string $code): array {
         // Only while the switch is on. Placeholder rows written with it off
         // would be built out of UPCs the operator was, at that moment, being
         // asked to name — and most of them get named seconds later.
+        //
+        // Open Food Facts being unreachable says nothing about the UPC, so that
+        // placeholder is marked to be asked about again.
+        $unreachable = !empty($off['unreachable']);
         if ($ignoreUnknown) {
-            nameUPCUnidentified($code);
+            nameUPCUnidentified($code, null, $unreachable);
             return unidentifiedHit($code, null);
         }
         return [
             'ok' => false, 'kind' => 'packaged', 'barcode' => $code,
-            'error' => 'UPC not found in Open Food Facts. Add it manually under Lookup Tables.',
+            'error' => $unreachable
+                ? 'Open Food Facts could not be reached. Try again, or add the item manually under Lookup Tables.'
+                : 'UPC not found in Open Food Facts. Add it manually under Lookup Tables.',
         ];
     }
 
@@ -457,13 +491,21 @@ function lookupBarcode(string $code): array {
     // the OFF + OpenAI calls above for a few seconds, so by the time we write,
     // the row may already be there. A bare INSERT raised a UNIQUE violation and
     // 500'd the scan; first writer wins instead, the same DO NOTHING the manual
-    // path in api_scan.php uses.
+    // path in api_scan.php uses. The exception is a placeholder left by an
+    // outage, which this answer replaces.
     $ins = $db->prepare(
         'INSERT INTO upc_lookup (upc, brand_name, generic_name, source, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(upc) DO NOTHING'
+         VALUES (:u, :b, :g, :s, :t)
+         ON CONFLICT(upc) DO UPDATE SET brand_name = excluded.brand_name,
+             generic_name = excluded.generic_name, source = excluded.source,
+             updated_at = excluded.created_at
+             WHERE upc_lookup.generic_name = :un AND upc_lookup.source = :r'
     );
-    $ins->execute([$code, $brandName, $generic, $source, now()]);
+    $ins->execute([':u' => $code, ':b' => $brandName, ':g' => $generic, ':s' => $source,
+                   ':t' => now(), ':un' => UNIDENTIFIED_NAME, ':r' => OFF_RETRY_SOURCE]);
+    // Scans taken during the outage follow the name, as they do when someone
+    // names a placeholder at the station (api_scan.php).
+    if ($row && $ins->rowCount() > 0) renameUPCScans($code, $generic, UNIDENTIFIED_NAME);
     // OFF knows it after all, so drop any miss recorded on an earlier pass.
     forgetUnidentifiedUPC($code);
     if ($ins->rowCount() === 0) {
@@ -487,6 +529,10 @@ function lookupBarcode(string $code): array {
     ];
 }
 
+// 'name' is null when there is no product name to be had. 'unreachable' is set
+// as well when Open Food Facts never actually answered: no connection, or an
+// error page or rate-limit notice in place of its usual reply, which carries a
+// `status` even for a UPC it doesn't know.
 function fetchFromOFF(string $upc): array {
     // v2 endpoint returns minimal payload when fields= is specified.
     $url = "https://world.openfoodfacts.org/api/v2/product/" . urlencode($upc) . ".json?fields=code,product_name,brands,generic_name,categories_tags";
@@ -498,10 +544,11 @@ function fetchFromOFF(string $upc): array {
         'ignore_errors' => true,
     ]]);
     $body = @file_get_contents($url, false, $ctx);
-    if ($body === false) return ['name' => null];
+    if ($body === false) return ['name' => null, 'unreachable' => true];
 
     $data = json_decode($body, true);
-    if (!is_array($data) || ($data['status'] ?? 0) !== 1) return ['name' => null];
+    if (!is_array($data) || !isset($data['status'])) return ['name' => null, 'unreachable' => true];
+    if ($data['status'] !== 1) return ['name' => null];
 
     $p = $data['product'] ?? [];
     $name = $p['product_name'] ?? '';

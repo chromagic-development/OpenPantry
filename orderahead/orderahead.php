@@ -357,10 +357,15 @@ function setBusy(busy) {
   }
 }
 
+// Set once staff confirm deducting a report that was already imported. Kept
+// with pendingFile, so "Try Again" after mapping doesn't ask a second time.
+var importAgain = false;
+
 // Send pendingFile, plus the mapping choices when retrying.
 function sendImport(mappings) {
   var fd = new FormData();
   fd.append('csv', pendingFile);
+  if (importAgain) fd.append('again', '1');
   if (mappings) fd.append('mappings', JSON.stringify(mappings));
 
   setBusy(true);
@@ -370,6 +375,17 @@ function sendImport(mappings) {
       setBusy(false);
       if (!data.ok) {
         showFormError(data.error || 'Could not import the CSV.');
+        return;
+      }
+      if (data.already_imported) {
+        if (confirm('This report was already imported on ' + data.imported_at +
+                    ' (' + data.filename + ', order #' + data.order_id + ').\n\n' +
+                    'Deduct it from inventory a second time?')) {
+          importAgain = true;
+          sendImport(mappings);
+        } else {
+          showFormWarn('Nothing was deducted. This report was already imported on ' + data.imported_at + '.');
+        }
         return;
       }
       if (data.needs_mapping) {
@@ -411,6 +427,7 @@ document.getElementById('oaForm').addEventListener('submit', function (e) {
   // A fresh upload starts over, even mid-mapping.
   hideMapping();
   pendingFile = fileEl.files[0];
+  importAgain = false;
   sendImport(null);
 });
 
