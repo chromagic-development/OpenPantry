@@ -75,9 +75,14 @@ try {
             break;
 
         // ── Complete an entire order ─────────────────────────────────────
+        // The client's name is only needed while the order is being picked, so
+        // it is blanked in the same statement that completes the order (notes
+        // too, in case they ever hold anything personal). Household size, date
+        // and items stay for the reports. '' rather than NULL: the column is
+        // NOT NULL.
         case 'complete_order':
             $orderId = (int)($_POST['order_id'] ?? 0);
-            $db->prepare("UPDATE orders SET status = 'complete' WHERE id = ?")->execute([$orderId]);
+            $db->prepare("UPDATE orders SET status = 'complete', name = '', notes = '' WHERE id = ?")->execute([$orderId]);
             echo json_encode(['success' => true]);
             break;
 

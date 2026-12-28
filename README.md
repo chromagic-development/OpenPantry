@@ -257,6 +257,11 @@ server only.
   *Access Denied* wall; JSON requests get a 403 carrying `access_denied:
   "network" | "hours"`, which an open scan station turns into a window naming
   the gate it hit. The Uptime Monitor is deliberately outside the gate.
+- **Client names are not kept.** A Menu Counter order holds the client's name
+  only while it is in the Order Queue: completing the order blanks the name (and
+  notes), and cancelling deletes the order. Household size, date and items stay
+  for the reports. `picklist.db` runs with `PRAGMA secure_delete = ON` so the
+  erased text is overwritten in the file.
 - **Field-level encryption.** PII security and privacy is paramount.
   Sensitive columns are encrypted at rest with libsodium (`crypto.php`):
   **every `settings` value** (the hashed `admin_password` /

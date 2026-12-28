@@ -188,6 +188,10 @@ function openPicklistDb(): PDO {
     // most recent commits.
     $db->exec("PRAGMA synchronous = NORMAL");
     $db->exec("PRAGMA foreign_keys = ON");
+    // Overwrite deleted content with zeros, so a client name blanked when its
+    // order completes (or deleted when it is cancelled) does not linger in the
+    // file's free space. Per-connection, like the two above.
+    $db->exec("PRAGMA secure_delete = ON");
 
     // Migrate: add unavailable column if it doesn't exist yet
     try { $db->exec("ALTER TABLE config_items ADD COLUMN unavailable INTEGER DEFAULT 0"); } catch (Exception $e) {}

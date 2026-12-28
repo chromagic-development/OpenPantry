@@ -21,6 +21,13 @@ if (!$name) {
     header('Location: index.php?error=name');
     exit;
 }
+// Capitalize the first letter of each word ("mary ann" -> "Mary Ann",
+// "jean-luc" -> "Jean-Luc"). The form only displays it that way (CSS), so this
+// is what makes the order queue show it. Other letters are left as typed, so
+// "McKenzie" survives.
+$name = preg_replace_callback('/(^|[\s-])(\p{Ll})/u', function ($m) {
+    return $m[1] . (function_exists('mb_strtoupper') ? mb_strtoupper($m[2], 'UTF-8') : strtoupper($m[2]));
+}, $name) ?? $name; // null = not valid UTF-8: keep it as typed
 
 // ── Family size (capped at 5) ─────────────────────────────────────────────────
 // Adults and children are each held to the form's own maximum (index.php offers

@@ -39,7 +39,10 @@ $errName  = isset($_GET['error']) && $_GET['error'] === 'name';
 $clientNotes = trim(menuSetting($db, 'client_notes'));
 
 $weekStart = date('M j', strtotime('monday this week'));
-$weekEnd   = date('j',   strtotime('friday this week'));
+// Name the month again when the week runs into a new one: "Dec 28 - Jan 1".
+$weekEnd   = date('M', strtotime('monday this week')) === date('M', strtotime('friday this week'))
+    ? date('j',   strtotime('friday this week'))
+    : date('M j', strtotime('friday this week'));
 $weekLabel = $weekStart . ' - ' . $weekEnd;
 ?>
 <!DOCTYPE html>
@@ -275,7 +278,7 @@ $weekLabel = $weekStart . ' - ' . $weekEnd;
   <div class="order-header">
     <div class="name-cell">
       <label for="cust_name">First Name</label>
-      <input type="text" id="cust_name" name="name" placeholder="First Name Only" required 
+      <input type="text" id="cust_name" name="name" autocapitalize="words" style="text-transform:capitalize;" placeholder="First Name Only" required 
              onfocus="this.placeholder='Use Keyboard Below'" onblur="this.placeholder='First Name Only'">
     </div>
     

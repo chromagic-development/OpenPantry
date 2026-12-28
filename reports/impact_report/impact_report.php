@@ -913,7 +913,7 @@ $clientPeople = (int)($clientRow['adults'] ?? 0) + (int)($clientRow['children'] 
 // Type filter without Pantry leaves it out the same way (see $includeCounter).
 $pdb = $includeCounter ? picklistDB() : null;
 $hasPicklist = false;
-$reqOrders = 0; $reqHouseholds = 0; $reqAdults = 0; $reqKids = 0;
+$reqOrders = 0; $reqAdults = 0; $reqKids = 0;
 $reqUnits = 0;
 $mReqOrders = array_fill_keys($months, 0);
 $mReqAdults = array_fill_keys($months, 0);
@@ -929,7 +929,6 @@ if ($pdb !== null) {
         $utcRange = array_combine([':ds', ':de'], fsEasternDaysUtc($dateStart, $dateEnd));
         $q = $pdb->prepare("
             SELECT o.id                              AS oid,
-                   LOWER(TRIM(o.name))               AS household,
                    COALESCE(o.adults, 0)             AS adults,
                    COALESCE(o.children, 0)           AS children,
                    o.created_at                      AS created_at
@@ -937,16 +936,11 @@ if ($pdb !== null) {
             WHERE o.created_at >= :ds AND o.created_at < :de
         ");
         $q->execute($utcRange);
-        $seen = [];
         foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
             $reqOrders++;
             $a = (int)$r['adults']; $k = (int)$r['children'];
             $reqAdults += $a; $reqKids += $k;
             $wsTally($a, $k);
-            // Names are read only to count distinct households and are never
-            // displayed or stored anywhere on this page.
-            $h = (string)$r['household'];
-            if ($h !== '' && !isset($seen[$h])) { $seen[$h] = true; $reqHouseholds++; }
             $m = fsUtcToEastern((string)$r['created_at'], 'Y-m');
             if (isset($monthIndex[$m])) {
                 $mReqOrders[$m]++;
@@ -2556,7 +2550,6 @@ renderNav('impact');
     </p>
     <div class="stat-grid">
       <div class="stat"><div class="v"><?= opN($reqOrders) ?></div><div class="k">Requests</div></div>
-      <div class="stat"><div class="v"><?= opN($reqHouseholds) ?></div><div class="k">Different Names Given</div></div>
       <div class="stat"><div class="v"><?= opN($reqAdults) ?></div><div class="k">Adults (person-visits)</div></div>
       <div class="stat"><div class="v"><?= opN($reqKids) ?></div><div class="k">Children (person-visits)</div></div>
       <div class="stat"><div class="v"><?= opN($reqUnits) ?></div><div class="k">Units Requested</div></div>
@@ -2845,10 +2838,8 @@ renderNav('impact');
         <strong><?= htmlspecialchars((string)$lbPerMeal) ?> lb per meal</strong>
         (1.2 lb is the Feeding America convention). No one counts meals directly.</li>
       <li><strong>"Households served" means service events, not distinct families.</strong>
-        A household that visits weekly is counted each visit. The counter-request
-        section shows how many different names were given, which is only a rough guide to
-        distinct households: many are a first name alone, so two families can share one
-        and one family can appear under several.</li>
+        A household that visits weekly is counted each visit. Client names are not kept
+        once a counter request is completed, so repeat visits cannot be told apart.</li>
       <li><strong>People reached is a floor.</strong> Household size is recorded only for
         home deliveries and counter requests; in-pantry shopping and event orders carry no
         household count, so real reach is higher than the figure shown.</li>
@@ -2885,8 +2876,8 @@ renderNav('impact');
       <?php endif; ?>
       <li><strong>No personal information appears in this report.</strong> Order rows never
         store client names or addresses; delivery notes carry only a client number and a
-        household size. Household names in <code>picklist.db</code> are read solely to count
-        the different names given and are never displayed.</li>
+        household size. The name given with a counter request is erased when the request
+        is completed, and this report never reads it.</li>
     </ul>
   </div>
 
