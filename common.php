@@ -24,6 +24,12 @@ function renderHead(string $title): void {
 <head>
 <link rel="icon" type="image/x-icon" href="<?= $p ?>menucounter/favicon.ico">
 <link rel="apple-touch-icon" href="<?= $p ?>apple-touch-icon.png">
+<!-- Android will not offer "Install app" without a manifest declaring 192px
+     and 512px icons; iOS needs only the apple-touch-icon above, which is why
+     the iPhone install already worked. $p keeps this right for pages in
+     subfolders; ?v= is the manifest mtime, as Chrome caches manifests hard. -->
+<link rel="manifest" href="<?= $p ?>manifest.json?v=<?= (int) @filemtime(__DIR__ . '/manifest.json') ?>">
+<meta name="theme-color" content="#FFFFFF">
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title><?= htmlspecialchars($title) ?> – OpenPantry</title>
