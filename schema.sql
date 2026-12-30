@@ -273,6 +273,8 @@ CREATE TABLE IF NOT EXISTS delivery_clients (
     address       TEXT    NOT NULL DEFAULT '',
     city          TEXT    NOT NULL DEFAULT '',
     phone         TEXT    NOT NULL DEFAULT '',
+    alt_phone     TEXT    NOT NULL DEFAULT '',   -- second number, printed on both delivery sheets
+    notes         TEXT    NOT NULL DEFAULT '',   -- free text, printed on both delivery sheets
     volunteer     TEXT    NOT NULL DEFAULT '',   -- legacy plaintext name, always '' now (see volunteer_id)
     volunteer_id  INTEGER,                       -- delivery_volunteers.id assigned to call this client; NULL = none
     enabled       INTEGER NOT NULL DEFAULT 1,   -- 0 = skip in delivery rotation

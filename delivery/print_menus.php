@@ -23,7 +23,8 @@
 // sheets travel with each delivery and we don't want unnecessary PII
 // circulating on paper. Phone is included so the volunteer can call the
 // client about the order; client id (CLIENT #N badge), first name, group,
-// and household size also make it onto the page.
+// household size, alternate phone, notes and the volunteer's name also make it
+// onto the page.
 $GLOBALS['FS_PREFIX'] = '../';
 require_once __DIR__ . '/../common.php';
 require_once __DIR__ . '/../auth.php';
@@ -55,10 +56,10 @@ $filterLabel = $volunteer === null
 
 // Pending clients, optionally narrowed to one group.
 // Address / city deliberately NOT selected — the printed form is meant to
-// expose only the client identifier + household + group + phone, so staff
+// expose only the client identifier + household + group + phones + notes, so staff
 // at the pantry can't accidentally circulate personal details on a
 // worksheet that travels with each delivery.
-$sql = "SELECT id, name, phone, adults, children, grp, volunteer_id
+$sql = "SELECT id, name, phone, alt_phone, notes, adults, children, grp, volunteer_id
           FROM delivery_clients
          WHERE enabled = 1 AND orderahead = 0 AND delivered_at IS NULL";
 $params = [];
@@ -81,28 +82,27 @@ $stmt = $db->prepare($sql);
 $stmt->execute($params);
 $clients = deliveryAttachVolunteers(array_map('fsDecryptClientFields', $stmt->fetchAll()), $volunteers);
 
-// Today's menu — same in-stock list the delivery kiosk uses. Flatten
-// has_detail items into one checkbox row per in-stock size variant
-// ("Butter Salted", "Butter Unsalted") so each row is a single tickbox.
+// Today's menu — same in-stock list the delivery kiosk uses, under the order
+// form's own headings (deliveryFormMenu: one AT COUNTER for all the counter
+// categories). An item with subtypes is one line with a checkbox per in-stock
+// subtype: "Butter: [] Salted [] Unsalted (1 count)". process_upload.php tells
+// the AI about this layout, so change the two together.
 // Carry the kids-only flag through so per-client rendering can hide those
 // rows when the client has 0 children (mirrors the index.php JS that hides
 // data-kids-only items when the children selector is 0).
 $menu     = buildDeliveryItems($db, $pdb);
-$catOrder = deliveryCategoryOrder($menu);
 $rows = [];
-foreach ($catOrder as $cat) {
-    if (empty($menu[$cat])) continue;
-    foreach ($menu[$cat] as $it) {
+foreach (deliveryFormMenu($menu) as $cat => $items) {
+    foreach ($items as $it) {
         $kidsOnly = !empty($it['has_factor'])
                  && !empty($it['use_children'])
                  && empty($it['use_adults']);
-        if (!empty($it['has_detail'])) {
-            foreach ($it['sizes'] as $sz) {
-                $rows[$cat][] = ['name' => $it['name'] . ' ' . $sz, 'kids_only' => $kidsOnly, 'item' => $it];
-            }
-        } else {
-            $rows[$cat][] = ['name' => $it['name'], 'kids_only' => $kidsOnly, 'item' => $it];
-        }
+        $rows[$cat][] = [
+            'name'      => $it['name'],
+            'sizes'     => !empty($it['has_detail']) ? $it['sizes'] : [],
+            'kids_only' => $kidsOnly,
+            'item'      => $it,
+        ];
     }
 }
 
@@ -111,7 +111,7 @@ foreach ($catOrder as $cat) {
 // persistDeliveryOrder() and the Qty / Weight formatting in
 // print_packing_lists.php (fmtAmount), so the order form and the packing
 // list always show the same numbers — weights go through the same
-// deliveryWeightLabel(), which adds the "or N each" for items with an Avg Wt.
+// deliveryWeightLabel(), which adds the "or N count" for items with an Avg Wt.
 function fmtPlannedAmount(array $item, int $adults, int $children): string {
     $adults   = max(1, $adults);
     $children = max(0, $children);
@@ -121,7 +121,7 @@ function fmtPlannedAmount(array $item, int $adults, int $children): string {
     if (!empty($qd['by_weight'])) {
         return deliveryWeightLabel((float)$qd['weight_lbs'], (float)($item['lb_per_each'] ?? 0));
     }
-    return (int)$qd['quantity'] . ' each';
+    return (int)$qd['quantity'] . ' count';
 }
 
 $sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.php), not today
@@ -173,17 +173,12 @@ $fillExample = '<span class="samples">Right '
   }
   .page + .page { break-before: page; page-break-before: always; }
   @media screen { body { background: #e6e6e6; } }
-  /* Title, then the client's group (large, boxed) and address barcode at the
+  /* Title and date, then the client's group (large, boxed) and address barcode at the
      top right. The barcode's CLIENT #N caption is how the AI upload
      (process_upload.php) tells whose form a page is; the barcode itself
      prints the client's address label at the label station (label/). */
   .list-head { display: flex; align-items: flex-start; gap: 0.25in; }
   .list-head .title { flex: 1 1 auto; min-width: 0; }
-  /* The volunteer who calls this client, top left at twice the 11pt of the
-     client details; blank leaves a line to write a name on. */
-  .volunteer { font-size: 22pt; font-weight: 700; line-height: 1.15; margin: 0 0 4px; }
-  .volunteer .lbl { font-size: 18pt; }
-  .volunteer .blank { display: inline-block; min-width: min(2.6in, 100%); border-bottom: 1.5px solid #000; }
 <?= DELIVERY_CLIENT_BARCODE_CSS ?>
   h1 { margin: 0 0 4px 0; font-size: 18pt; }
   /* "Page 1 of 3" … on a form of more than one page: the AI upload reads it
@@ -205,10 +200,13 @@ $fillExample = '<span class="samples">Right '
   .subhead .sample { width: 13px; height: 13px; vertical-align: -2px; margin-left: 2px; }
   .client-info {
     border: 1px solid #444; border-radius: 6px; padding: 8px 12px;
-    margin: 10px 0 14px; font-size: 11pt;
-    display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 18px;
-    clear: both;
+    margin: 10px 0; font-size: 11pt;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 18px;
   }
+  .client-info > div { overflow-wrap: anywhere; }
+  .client-info .notes { white-space: pre-line; } /* keep the note's line breaks */
+  /* No volunteer assigned: a line to write a name on. */
+  .client-info .blank { display: inline-block; width: 1in; border-bottom: 1px solid #000; }
   .client-info .lbl {
     font-size: 9pt; color: #555; text-transform: uppercase;
     letter-spacing: .5px; margin-right: 4px;
@@ -225,6 +223,16 @@ $fillExample = '<span class="samples">Right '
   }
   .item { display: flex; align-items: center; gap: 8px; line-height: 1.5; }
   .item .qty { font-weight: 700; white-space: nowrap; }
+  /* An item with subtypes: its own full-width line, the item's name and then a
+     checkbox per subtype. The gap between choices is much wider than the one
+     between a box and its label, and a choice never breaks across lines, so
+     neither a person nor the AI upload can pair a box with the wrong label. */
+  .item.multi { grid-column: 1 / -1; align-items: flex-start; gap: 14px; }
+  .item.multi .item-name { flex: 0 1 auto; max-width: 40%; }
+  .item.multi .opts { flex: 1 1 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 26px; }
+  /* A list too long for one line lines up in even columns instead. */
+  .item.multi .opts.cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(142px, 1fr)); column-gap: 8px; }
+  .item.multi .opt { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .cb {
     display: inline-block; width: 14px; height: 14px; flex: 0 0 14px;
     border: 1.5px solid #000; border-radius: 2px; background: #fff;
@@ -258,14 +266,9 @@ $fillExample = '<span class="samples">Right '
       <div class="list-head">
         <div class="title">
           <?php $vol = trim((string)($c['volunteer'] ?? '')); ?>
-          <div class="volunteer"><span class="lbl">Volunteer:</span>
-            <?= $vol !== '' ? htmlspecialchars($vol) : '<span class="blank">&nbsp;</span>' ?></div>
           <h1>Delivery Order Form<span class="page-of" hidden> · Page <span class="pg-no">1</span> of <span class="pg-total">1</span></span></h1>
           <div class="subhead">
             <span class="for-date">For <?= htmlspecialchars($sheetDate) ?></span>
-            <div class="qty-note"><strong>Use a black marker. Fill in the whole box for each item the client wants:</strong>
-              <?= $fillExample ?>
-              Leave all other boxes empty. Write any special Qty/Weight request next to the item.</div>
           </div>
         </div>
         <div class="group-box"><?= htmlspecialchars($c['grp']) ?></div>
@@ -275,10 +278,16 @@ $fillExample = '<span class="samples">Right '
       <div class="client-info">
         <div><span class="lbl">Name:</span><?= htmlspecialchars($c['name']) ?></div>
         <div><span class="lbl">Phone:</span><?= htmlspecialchars($c['phone']) ?></div>
-        <div><span class="lbl">Household:</span>
-          <?= (int)$c['adults'] ?> adult<?= (int)$c['adults'] === 1 ? '' : 's' ?>,
-          <?= (int)$c['children'] ?> child<?= (int)$c['children'] === 1 ? '' : 'ren' ?>
-        </div>
+        <div><span class="lbl">Household:</span><?= (int)$c['adults'] ?> adult<?= (int)$c['adults'] === 1 ? '' : 's' ?>,
+          <?= (int)$c['children'] ?> child<?= (int)$c['children'] === 1 ? '' : 'ren' ?></div>
+        <div><span class="lbl">Alt Phone:</span><?= htmlspecialchars($c['alt_phone']) ?></div>
+        <div><span class="lbl">Volunteer:</span><?= $vol !== '' ? htmlspecialchars($vol) : '<span class="blank">&nbsp;</span>' ?></div>
+        <div class="notes"><span class="lbl">Notes:</span><?= htmlspecialchars($c['notes']) ?></div>
+      </div>
+      <div class="subhead">
+        <div class="qty-note"><strong>Use a black marker. Fill in the whole box for each item the client wants:</strong>
+          <?= $fillExample ?>
+          Leave all other boxes empty. Write any special Qty/Weight request next to the item.</div>
       </div>
 
       <?php
@@ -298,7 +307,7 @@ $fillExample = '<span class="samples">Right '
             if ($kept) $visibleRows[$cat] = $kept;
         }
         // Where the administrator's split starts a new page on this form.
-        $splitAt = deliverySplitStart(array_keys($visibleRows));
+        $splitAt = deliveryFormSplitStart(array_keys($visibleRows), array_keys($menu));
       ?>
       <?php if (empty($visibleRows)): ?>
         <div class="empty"><?= deliveryIgnoresStock() ? 'No Deliverable items to offer.' : 'No items currently in stock to offer.' ?></div>
@@ -309,6 +318,20 @@ $fillExample = '<span class="samples">Right '
             <h2><?= htmlspecialchars($cat) ?><span class="cont" hidden> (continued)</span></h2>
             <div class="items">
               <?php foreach ($items as $r): ?>
+                <?php if ($r['sizes']):
+                  $lens = array_map('mb_strlen', $r['sizes']);
+                  $cols = array_sum($lens) > 60 && max($lens) <= 15; // 15: what fits a column
+                ?>
+                <div class="item multi">
+                  <span class="item-name"><?= htmlspecialchars($r['name']) ?>:</span>
+                  <span class="opts<?= $cols ? ' cols' : '' ?>">
+                    <?php foreach ($r['sizes'] as $sz): ?>
+                      <span class="opt"><span class="cb" aria-hidden="true"></span><?= htmlspecialchars($sz) ?></span>
+                    <?php endforeach; ?>
+                    <span class="qty">(<?= htmlspecialchars(fmtPlannedAmount($r['item'], $adults, $children)) ?>)</span>
+                  </span>
+                </div>
+                <?php continue; endif; ?>
                 <div class="item">
                   <span class="cb" aria-hidden="true"></span>
                   <span><?= htmlspecialchars($r['name']) ?>

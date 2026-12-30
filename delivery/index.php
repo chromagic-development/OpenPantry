@@ -314,7 +314,7 @@ renderHead('Deliveries');
                          min="<?= $byWeight ? '0.01' : '1' ?>" max="<?= $byWeight ? '500' : '999' ?>"
                          step="<?= $byWeight ? '0.01' : '1' ?>"
                          aria-label="<?= $byWeight ? 'Weight in pounds' : 'Quantity' ?> for <?= htmlspecialchars($it['name']) ?>">
-                  <span class="dp-amt-unit"><?= $byWeight ? 'lb' : 'each' ?></span>
+                  <span class="dp-amt-unit"><?= $byWeight ? 'lb' : 'count' ?></span>
                   <button type="button" class="dp-amt-reset" title="Back to the calculated amount">↺</button>
                 </div>
               </div>
@@ -643,14 +643,14 @@ function calcAmount(p, adults, children) {
   if (count < 1) count = 1;
   var qty = Math.ceil(count * factor);
   if (qty < 1) qty = 1;
-  return { value: qty, text: what + ' × ' + fmtNum(factor) + ', rounded up = ' + qty + ' each' };
+  return { value: qty, text: what + ' × ' + fmtNum(factor) + ', rounded up = ' + qty + ' count' };
 }
 
-// "or N each" for a weight, when the item has an Avg Wt (deliveryWeightLabel).
+// "or N count" for a weight, when the item has an Avg Wt (deliveryWeightLabel).
 function eachNote(p, lbs) {
   var lbEach = parseFloat(p.getAttribute('data-lb-each')) || 0;
   if (p.getAttribute('data-by-weight') !== '1' || lbEach <= 0 || !(lbs > 0)) return '';
-  return ' (about ' + Math.max(1, Math.round(lbs / lbEach)) + ' each)';
+  return ' (about ' + Math.max(1, Math.round(lbs / lbEach)) + ' count)';
 }
 
 function setManual(p, on) {

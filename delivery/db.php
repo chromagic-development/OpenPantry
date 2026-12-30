@@ -724,6 +724,53 @@ function deliverySplitStart(array $cats): ?string {
     return null;
 }
 
+// ── Delivery Order Form layout ──────────────────────────────────────────────
+// Used by print_menus.php (what is printed) and deliveryMenuFlat() (what the
+// AI upload is told to look for), so the two can't drift apart.
+
+// The heading a category prints under on the order form: every category whose
+// name contains "AT COUNTER" ("DAIRY AT COUNTER", "FROZEN ITEMS AT COUNTER")
+// shares one. The on-screen menu and the packing list keep them separate.
+const DELIVERY_COUNTER_HEADING = 'AT COUNTER';
+function deliveryFormCategory(string $cat): string {
+    return stripos($cat, DELIVERY_COUNTER_HEADING) !== false ? DELIVERY_COUNTER_HEADING : $cat;
+}
+
+// buildDeliveryItems()'s menu regrouped by order-form heading, in the delivery
+// category order. AT COUNTER prints where the first of its categories would,
+// with its items A-Z.
+function deliveryFormMenu(array $menu): array {
+    $out = [];
+    foreach (deliveryCategoryOrder($menu) as $cat) {
+        foreach ($menu[$cat] ?? [] as $it) $out[deliveryFormCategory($cat)][] = $it;
+    }
+    if (isset($out[DELIVERY_COUNTER_HEADING])) {
+        usort($out[DELIVERY_COUNTER_HEADING], function ($a, $b) { return strcasecmp($a['name'], $b['name']); });
+    }
+    return $out;
+}
+
+// deliverySplitStart() for the order form, whose headings ($cats) may include
+// the shared AT COUNTER. A split set on any AT COUNTER category starts the new
+// page at that heading. $menuCats is every category on today's menu, to place
+// a split category this client's form lacks.
+function deliveryFormSplitStart(array $cats, array $menuCats): ?string {
+    $split = deliveryFormSplitCategory();
+    if ($split === '' || !$cats) return null;
+    $cats   = array_map('strval', $cats);
+    $target = deliveryFormCategory($split);
+    $at     = array_search($target, $cats, true);
+    if ($at !== false) return $at > 0 ? $target : null;
+
+    $order = deliveryCategoryOrder(array_fill_keys(array_merge($menuCats, [$split]), true));
+    $pos   = [];
+    foreach ($order as $i => $cat) $pos[deliveryFormCategory((string)$cat)] ??= $i;
+    foreach ($cats as $i => $cat) {
+        if (($pos[$cat] ?? PHP_INT_MAX) >= $pos[$target]) return $i > 0 ? $cat : null;
+    }
+    return null;
+}
+
 // Save a new delivery category order from the drag-and-drop on index.php.
 // $shown is the categories the page showed, in their new order — only the ones
 // with something in stock, so the rest keep their places: the shown names
@@ -848,15 +895,15 @@ function deliveryItemQuantity(array $item, int $adults, int $children, float $fa
 // Order Form (print_menus.php) and the Packing & Delivery List
 // (print_packing_lists.php) — so the two always agree. When the lb item has an
 // Avg Wt (lb ea) on the Inventory page, the piece count that weight works out
-// to follows it, "3 lb or 9 each", so the packer can fill the line either way.
-// $eachFirst swaps the two, "9 each or 3 lb"; the packing list leads with the
+// to follows it, "3 lb or 9 count", so the packer can fill the line either way.
+// $eachFirst swaps the two, "9 count or 3 lb"; the packing list leads with the
 // count.
 // The count is rounded to the nearest whole piece and never drops below one.
 // With no Avg Wt there is nothing to convert by, and the weight stands alone.
 function deliveryWeightLabel(float $lbs, float $lbPerEach = 0.0, bool $eachFirst = false): string {
     $weight = rtrim(rtrim(number_format($lbs, 2, '.', ''), '0'), '.') . ' lb';
     if ($lbPerEach <= 0) return $weight;
-    $each = max(1, (int)round($lbs / $lbPerEach)) . ' each';
+    $each = max(1, (int)round($lbs / $lbPerEach)) . ' count';
     return $eachFirst ? $each . ' or ' . $weight : $weight . ' or ' . $each;
 }
 
@@ -1044,24 +1091,24 @@ function persistDeliveryOrder(
     }
 }
 
-// Flatten the kiosk menu into the same name list that print_menus.php prints
-// on each form. Returns [['form_name' => 'Butter Salted', 'key' => 'c:7',
-// 'size' => 'Salted', 'category' => 'DAIRY'], ...]. Used by process_upload.php
+// Flatten the order form's menu into one entry per printed checkbox, in printed
+// order. Returns [['form_name' => 'Butter Salted', 'key' => 'c:7', 'item' =>
+// 'Butter', 'size' => 'Salted', 'category' => 'DAIRY'], ...]; an item with
+// subtypes prints as one line, "Butter: [] Salted [] Unsalted". Used by process_upload.php
 // to (a) hand the model the exact menu strings to match against, and (b)
 // reverse the model's selections back into the menu keys persistDeliveryOrder
 // expects.
 function deliveryMenuFlat(PDO $db, ?PDO $pdb): array {
-    $menu     = buildDeliveryItems($db, $pdb);
-    $catOrder = deliveryCategoryOrder($menu);
     $out = [];
-    foreach ($catOrder as $cat) {
-        if (empty($menu[$cat])) continue;
-        foreach ($menu[$cat] as $it) {
+    foreach (deliveryFormMenu(buildDeliveryItems($db, $pdb)) as $cat => $items) {
+        $cat = (string)$cat;
+        foreach ($items as $it) {
             if (!empty($it['has_detail'])) {
                 foreach ($it['sizes'] as $sz) {
                     $out[] = [
                         'form_name' => $it['name'] . ' ' . $sz,
                         'key'       => $it['key'],
+                        'item'      => $it['name'],
                         'size'      => $sz,
                         'category'  => $cat,
                     ];
@@ -1070,6 +1117,7 @@ function deliveryMenuFlat(PDO $db, ?PDO $pdb): array {
                 $out[] = [
                     'form_name' => $it['name'],
                     'key'       => $it['key'],
+                    'item'      => $it['name'],
                     'size'      => null,
                     'category'  => $cat,
                 ];

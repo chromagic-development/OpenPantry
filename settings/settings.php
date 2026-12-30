@@ -408,7 +408,7 @@ renderNav('settings');
   <?php endif; ?>
 
   <!-- Security status. The admin password is always one-way hashed. The OpenAI
-       key, allowed IP, and client address/city/phone are encrypted at rest with
+       key, allowed IP, and client address/city/phones/notes are encrypted at rest with
        libsodium — but only when the PHP `sodium` extension is present (7.2+). -->
   <?php if (!fsCryptoAvailable()): ?>
     <div class="banner warn">
@@ -416,7 +416,7 @@ renderNav('settings');
       <div>
         <strong>Field encryption is OFF.</strong> The PHP <code>sodium</code>
         extension isn't available, so the OpenAI key, allowed IP, and client
-        address/city/phone are stored as <em>plain text</em>. (The admin password
+        address/city/phones/notes are stored as <em>plain text</em>. (The admin password
         is one-way hashed regardless, so it's protected either way.) Switch this
         site to <strong>PHP 7.2 or newer</strong> (cPanel → “Select PHP Version”)
         to turn on field encryption — existing values are encrypted automatically

@@ -626,7 +626,7 @@ E.append(body(
     "numbers are private (see below)."))
 # print_packing_lists.php: deliveryWeightLabel(..., $eachFirst = true).
 E.append(bullet("On a <b>Packing &amp; Delivery List</b>, produce can read "
-                "<b>9 each or 3 lb</b>: pack either nine pieces or three pounds, "
+                "<b>9 count or 3 lb</b>: pack either nine pieces or three pounds, "
                 "whichever is easier. A line with only a weight, such as "
                 "<b>1.5 lb</b>, goes on the scale."))
 
