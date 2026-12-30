@@ -12,6 +12,10 @@ $totalOrders   = (int)$db->query("SELECT COUNT(*) FROM orders")->fetchColumn();
 $totalScans    = (int)$db->query("SELECT COUNT(*) FROM scans")->fetchColumn();
 $cachedUpcs    = (int)$db->query("SELECT COUNT(*) FROM upc_lookup")->fetchColumn();
 $produceCount  = (int)$db->query("SELECT COUNT(*) FROM produce_lookup")->fetchColumn();
+// Distinct item types ever scanned, the same notion of "item type" as the
+// per-order `uniq` column below. Counted over scans rather than upc_lookup so
+// it reflects what has actually come through the door, produce included.
+$itemTypes     = (int)$db->query("SELECT COUNT(DISTINCT generic_name) FROM scans")->fetchColumn();
 // Pounds of produce actually weighed, all time. Store-printed item labels are
 // left out: older rows filed weighed deli meat as kind='produce'.
 $produceLbs    = (float)$db->query(
@@ -30,6 +34,11 @@ $recent = $db->query(
 renderHead('Dashboard');
 renderNav('index');
 ?>
+<style>
+  /* Six tiles: narrower than the shared 160px minimum so they share one row. */
+  .stat-grid.glance { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
+  .stat-grid.glance .stat { padding-left: 4px; padding-right: 4px; }
+</style>
 <div class="container">
 
 <?php if ($openOrders): ?>
@@ -55,11 +64,12 @@ renderNav('index');
 
   <div class="card">
     <h2>At a Glance</h2>
-    <div class="stat-grid">
+    <div class="stat-grid glance">
       <div class="stat"><div class="v"><?= $totalOrders ?></div><div class="k">Orders Tracked</div></div>
       <div class="stat"><div class="v"><?= $totalScans ?></div><div class="k">Total Scans</div></div>
       <div class="stat"><div class="v"><?= $cachedUpcs ?></div><div class="k">Cached UPCs</div></div>
       <div class="stat"><div class="v"><?= $produceCount ?></div><div class="k">Produce Codes</div></div>
+      <div class="stat"><div class="v"><?= $itemTypes ?></div><div class="k">Item Types</div></div>
       <div class="stat"><div class="v"><?= number_format($produceLbs, 1, '.', '') ?></div><div class="k">Total Produce (lb)</div></div>
     </div>
   </div>
