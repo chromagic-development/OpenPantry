@@ -1,8 +1,8 @@
 <?php
 // Delivery client manager. Lets staff build and maintain a reusable list of
 // delivery clients — each carrying the same fields as the "New Delivery" form
-// (first name, adults, children, group, address, city, phone) plus an
-// "enabled" flag. The delivery menu (../index.php) cycles through the enabled
+// (first name, adults, children, group, address, city, phone) plus an alternate
+// phone, notes and an "enabled" flag. The delivery menu (../index.php) cycles through the enabled
 // clients that haven't yet had a packing list printed.
 //
 // Administrator-password protected (this manager edits the client roster, so it
@@ -69,6 +69,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($curCity !== '' && !in_array($curCity, $allowedCities, true)) $allowedCities[] = $curCity;
         if ($city !== '' && !in_array($city, $allowedCities, true)) $city = '';
         $phone    = trim((string)($_POST['phone'] ?? ''));
+        $altPhone = trim((string)($_POST['alt_phone'] ?? ''));
+        // Capped (as on the form) so a note can't crowd the printed sheets.
+        $notes    = str_replace("\r\n", "\n", trim((string)($_POST['notes'] ?? '')));
+        $notes    = mb_substr($notes, 0, 300);
         // Volunteer (required): the id of a row on the Volunteers card.
         $volunteerId = (int)($_POST['volunteer_id'] ?? 0);
         if (!array_key_exists($volunteerId, deliveryVolunteers($db))) $volunteerId = 0;
@@ -92,13 +96,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $address = fsMaybeEncrypt($address);
         $city    = fsMaybeEncrypt($city);
         $phone   = fsMaybeEncrypt($phone);
+        $altPhone = fsMaybeEncrypt($altPhone);
+        $notes    = fsMaybeEncrypt($notes);
 
         if ($id > 0) {
             $db->prepare(
                 "UPDATE delivery_clients
-                    SET name=?, adults=?, children=?, grp=?, address=?, city=?, phone=?, volunteer_id=?, enabled=?, orderahead=?
+                    SET name=?, adults=?, children=?, grp=?, address=?, city=?, phone=?, alt_phone=?, notes=?, volunteer_id=?, enabled=?, orderahead=?
                   WHERE id=?"
-            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteerId, $enabled, $orderAhead, $id]);
+            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $altPhone, $notes, $volunteerId, $enabled, $orderAhead, $id]);
             // An OrderAhead client has no delivery state; clear any, so
             // unticking OrderAhead later brings them back as Pending.
             if ($orderAhead) $db->prepare("UPDATE delivery_clients SET delivered_at=NULL WHERE id=?")->execute([$id]);
@@ -106,9 +112,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $nextSort = (int)$db->query("SELECT COALESCE(MAX(sort_order),0)+1 FROM delivery_clients")->fetchColumn();
             $db->prepare(
                 "INSERT INTO delivery_clients
-                    (name, adults, children, grp, address, city, phone, volunteer_id, enabled, orderahead, sort_order, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $volunteerId, $enabled, $orderAhead, $nextSort, now()]);
+                    (name, adults, children, grp, address, city, phone, alt_phone, notes, volunteer_id, enabled, orderahead, sort_order, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )->execute([$name, $adults, $children, $grp, $address, $city, $phone, $altPhone, $notes, $volunteerId, $enabled, $orderAhead, $nextSort, now()]);
         }
         header('Location: client.php?saved=1');
         exit;
@@ -228,7 +234,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 // from this list below).
 $volunteerList = deliveryVolunteers($db); // id => name, A-Z
 $clients = deliveryAttachVolunteers(array_map('fsDecryptClientFields', $db->query(
-    "SELECT id, name, adults, children, grp, address, city, phone, volunteer_id, enabled, orderahead, delivered_at
+    "SELECT id, name, adults, children, grp, address, city, phone, alt_phone, notes, volunteer_id, enabled, orderahead, delivered_at
        FROM delivery_clients
       ORDER BY sort_order, id"
 )->fetchAll()), $volunteerList);
@@ -285,6 +291,8 @@ $fGrp      = $edit['grp']      ?? '';
 $fAddress  = $edit['address']  ?? '';
 $fCity     = $edit['city']     ?? '';
 $fPhone     = $edit['phone']     ?? '';
+$fAltPhone  = $edit['alt_phone'] ?? '';
+$fNotes     = $edit['notes']     ?? '';
 $fVolunteerId = (int)($edit['volunteer_id'] ?? 0);
 $fEnabled   = $edit ? (int)$edit['enabled'] === 1 : true;
 $fOrderAhead = $edit ? (int)$edit['orderahead'] === 1 : false;
@@ -543,8 +551,10 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
         </div>
       </div>
 
-      <div class="row" style="margin-top:14px; align-items:end;">
-        <div style="flex:1 1 280px;">
+      <!-- Volunteer spans the Address + City columns above, so Alt Phone sits
+           directly under Phone. -->
+      <div class="row" style="margin-top:14px; align-items:start;">
+        <div style="flex:4 1 490px;">
           <label for="volunteer">Volunteer</label>
           <select id="volunteer" name="volunteer_id" required>
             <option value=""<?= isset($volunteerList[$fVolunteerId]) ? '' : ' selected' ?>>Select volunteer…</option>
@@ -558,6 +568,17 @@ renderNav('delivery'); // full app menu + Log out, with Deliveries highlighted
             </div>
           <?php endif; ?>
         </div>
+        <div style="flex:1 1 160px;">
+          <label for="alt_phone">Alt Phone</label>
+          <input type="text" id="alt_phone" name="alt_phone" autocomplete="off"
+                 placeholder="(555) 123-4567" value="<?= htmlspecialchars($fAltPhone) ?>">
+        </div>
+      </div>
+
+      <div style="margin-top:14px;">
+        <label for="notes">Notes</label>
+        <textarea id="notes" name="notes" rows="2" maxlength="300" autocomplete="off"
+                  placeholder="Printed on the Delivery Order Form and the Packing &amp; Delivery List"><?= htmlspecialchars($fNotes) ?></textarea>
       </div>
 
       <div style="display:flex; align-items:center; gap:18px; margin-top:16px; flex-wrap:wrap;">

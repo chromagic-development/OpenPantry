@@ -119,6 +119,12 @@ function callOpenAIVision(string $apiKey, string $model, string $userPrompt, str
                           .  'group code such as "K-2" or "E-1": that is NOT the client number. '
                           .  'Below the client info is a category-organized list of items, '
                           .  'each with a small square checkbox to its LEFT. '
+                          .  'An item that comes in several types is printed as ONE line: the '
+                          .  'item name and a colon, then a separate checkbox for each type, '
+                          .  'e.g. "Butter: [ ] Salted   [ ] Unsalted   (1 count)". On such a '
+                          .  'line each checkbox belongs to the type printed immediately to its '
+                          .  'RIGHT, never to the type before it, and a long line may wrap. '
+                          .  'Judge every checkbox on the line separately. '
                           .  'A long form is printed on several pages: each then says '
                           .  '"Page X of Y" (e.g. "Page 2 of 3") beside its "Delivery Order Form" '
                           .  'title and shows the same CLIENT #N, and each lists only part of '
@@ -172,6 +178,17 @@ function callOpenAIVision(string $apiKey, string $model, string $userPrompt, str
     $json = json_decode($text, true);
     if (!is_array($json)) return ['ok' => false, 'error' => 'Bad JSON from model: ' . substr($text, 0, 200)];
     return ['ok' => true, 'data' => $json];
+}
+
+// A menu name reduced to what matters for matching the model's answer to it:
+// lowercase, with colons dropped, every kind of dash made "-", runs of spaces
+// collapsed and a trailing Qty/Weight removed. So "Butter: Salted (1 count)"
+// still finds "Butter Salted" instead of being lost.
+function formNameKey(string $name): string {
+    $name = preg_replace('/\s*\([^()]*\d\s*(?:count|each|lb)\)\s*$/iu', '', $name) ?? $name;
+    $name = str_replace(["\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2212}"], '-', $name);
+    $name = str_replace(':', ' ', $name);
+    return strtolower(trim(preg_replace('/\s+/u', ' ', $name) ?? $name));
 }
 
 function rmrf(string $dir): void {
@@ -238,16 +255,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         // Today's flat menu — same set print_menus.php put on the forms.
         $flatMenu = $fatal === null ? deliveryMenuFlat($db, $pdb) : [];
-        $byFormName = [];
-        $menuByCat  = [];
+        // $nameKeys maps every spelling the model may answer with (see
+        // formNameKey) to the menu row's own lowercased name.
+        $nameKeys  = [];
+        $menuByCat = [];
+        $lineTypes = []; // subtype item => its types, one printed line each
         foreach ($flatMenu as $row) {
-            $byFormName[strtolower($row['form_name'])] = $row;
+            $nameKeys[formNameKey($row['form_name'])] ??= strtolower($row['form_name']);
             $menuByCat[$row['category']][] = $row['form_name'];
+            if ($row['size'] !== null) $lineTypes[$row['item']][] = $row;
         }
         $menuPrompt = '';
         foreach ($menuByCat as $cat => $names) {
             $menuPrompt .= $cat . ":\n";
             foreach ($names as $n) $menuPrompt .= "  - " . $n . "\n";
+        }
+        // The one-line items, spelled out: what is printed, and the name to
+        // answer with for each checkbox on the line.
+        $linePrompt = '';
+        foreach ($lineTypes as $item => $types) {
+            $printed = $item . ':';
+            $answers = [];
+            foreach ($types as $t) {
+                $printed  .= ' [ ] ' . $t['size'];
+                $answers[] = '"' . $t['form_name'] . '"';
+            }
+            $linePrompt .= "  - Printed: " . $printed . "\n"
+                         . "    Return " . count($types) . ' separate ' . (count($types) === 1 ? 'entry' : 'entries')
+                         . ', left to right: ' . implode(', ', $answers) . "\n";
+        }
+        if ($linePrompt !== '') {
+            $linePrompt = "These items are each printed as ONE line with a checkbox per type. Each\n"
+                        . "checkbox belongs to the type immediately to its RIGHT:\n" . $linePrompt . "\n";
         }
         // Pass A: flat enumeration in printed order. Good baseline; the
         // weak spot is items in the middle of a long list, where attention
@@ -258,10 +297,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $pageJson = ' "page": <the X of a printed "Page X of Y", or 1 if there is none>,'
                   . ' "pages": <the Y of a printed "Page X of Y", or 1 if there is none>,';
         $userPromptA =
-            "Today's menu — these are the EXACT strings printed on the form, in printed "
-          . "order. You must return one entry per item printed on this page, using these "
-          . "strings verbatim:\n\n"
+            "Today's menu — one entry per checkbox on the form, in printed order. You must "
+          . "return one entry per checkbox printed on this page, using these strings "
+          . "verbatim as form_name:\n\n"
           . $menuPrompt . "\n"
+          . $linePrompt
           . "Return JSON of the form:\n"
           . '{"client_id": <integer N from the CLIENT #N caption under the barcode>,'
           . $pageJson
@@ -277,8 +317,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           . "  - status is \"unchecked\" if the printed square is empty.\n"
           . "  - status is \"unsure\" ONLY if the mark is genuinely ambiguous (e.g. a stray\n"
           . "    pen line that may or may not land inside the box).\n"
-          . "  - On the form, each item name is followed by a parenthesized Qty/Weight,\n"
-          . "    e.g. \"(2 each)\", \"(1.5 lb)\" or \"(3 lb or 9 each)\", possibly\n"
+          . "  - On the form, each item name (or a line of types) is followed by a Qty/Weight,\n"
+          . "    e.g. \"(2 count)\", \"(1.5 lb)\" or \"(3 lb or 9 count)\", possibly\n"
           . "    hand-corrected. That suffix is NOT part of the item name — ignore it and\n"
           . "    use the strings above verbatim.\n"
           . "  - Do not invent items, rename items, or skip items.";
@@ -299,11 +339,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             "You are inspecting a scanned delivery order form, category by category. "
           . "For EACH category below, examine EVERY listed item — do not skip any "
           . "category, and do not skip any item within a category. The category "
-          . "headers (DAIRY, DRY GOODS, FROZEN ITEMS, PRODUCE, OTHER ITEMS, etc.) "
+          . "headers (DAIRY, DRY GOODS, AT COUNTER, PRODUCE, OTHER ITEMS, etc.) "
           . "appear as bold labels on the form. Each item has a small printed "
           . "checkbox to its LEFT.\n\n"
           . "Categories and items (exact strings, exact counts):\n\n"
           . $menuPromptCounted . "\n"
+          . $linePrompt
           . "Return JSON of the form:\n"
           . '{"client_id": <integer N from the CLIENT #N caption under the barcode>,'
           . $pageJson
@@ -321,8 +362,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
           . "    slash, dot, scribble, fully blacked-out fill).\n"
           . "  - status is \"unchecked\" only when the box is clearly empty.\n"
           . "  - status is \"unsure\" when the mark is genuinely ambiguous.\n"
-          . "  - Each printed item name ends with a parenthesized Qty/Weight, e.g.\n"
-          . "    \"(2 each)\", \"(1.5 lb)\" or \"(3 lb or 9 each)\", possibly hand-corrected.\n"
+          . "  - Each printed item name (or line of types) ends with a Qty/Weight, e.g.\n"
+          . "    \"(2 count)\", \"(1.5 lb)\" or \"(3 lb or 9 count)\", possibly hand-corrected.\n"
           . "    Ignore that suffix — it is not part of the item name.\n"
           . "  - Use the form_name strings verbatim. Do not invent or rename.";
 
@@ -337,19 +378,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Local helper: parse one AI response into a [form_name => status]
             // map. Tolerates the legacy bare-string response shape (treats
             // every entry as "checked") so an out-of-sync prompt still works.
-            $parseAiItems = function ($aiItems) {
+            // A mark reported under a name that isn't on the menu can't be
+            // ordered; it goes in $unknown so staff are told to check the paper.
+            $parseAiItems = function ($aiItems, array &$unknown) use ($nameKeys) {
                 if (!is_array($aiItems)) return [];
                 $map = [];
+                $put = function (string $name, string $st) use (&$map, &$unknown, $nameKeys) {
+                    $key = $nameKeys[formNameKey($name)] ?? null;
+                    if ($key !== null) $map[$key] = $st;
+                    elseif ($st !== 'unchecked' && trim($name) !== '') $unknown[trim($name)] = true;
+                };
                 foreach ($aiItems as $entry) {
                     if (is_string($entry)) {
-                        $map[strtolower(trim($entry))] = 'checked';
+                        $put($entry, 'checked');
                     } elseif (is_array($entry) && isset($entry['form_name'])) {
-                        $name = strtolower(trim((string)$entry['form_name']));
                         $st   = strtolower(trim((string)($entry['status'] ?? 'checked')));
                         if (!in_array($st, ['checked', 'unchecked', 'unsure'], true)) {
                             $st = 'unchecked';
                         }
-                        $map[$name] = $st;
+                        $put((string)$entry['form_name'], $st);
                     }
                 }
                 return $map;
@@ -377,6 +424,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $part = 0;
                 $parts = 1;
                 $firstError = null;
+                $unknown = [];
                 foreach ($passConfigs as $cfg) {
                     $r = callOpenAIVision($apiKey, $model, $cfg['prompt'], $imagePath, $cfg['temperature']);
                     if (!$r['ok']) {
@@ -388,7 +436,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if ($clientId === 0) $clientId = (int)($data['client_id'] ?? 0);
                     if ($part === 0) $part = (int)($data['page'] ?? 0);
                     $parts = max($parts, (int)($data['pages'] ?? 1));
-                    $passes[] = $parseAiItems($data['items'] ?? []);
+                    $passes[] = $parseAiItems($data['items'] ?? [], $unknown);
                 }
                 if (empty($passes)) {
                     $reads[] = ['page' => $pageNum, 'error' => 'OpenAI: ' . ($firstError ?? 'unknown error')];
@@ -436,6 +484,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'parts'     => min(MAX_FORM_PAGES, max(1, $parts, $part)),
                     'include'   => $include,
                     'unsure'    => $unsure,
+                    'unknown'   => $unknown,
                 ];
             }
 
@@ -501,8 +550,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     continue;
                 }
 
-                $include = []; $unsureKeys = [];
+                $include = []; $unsureKeys = []; $unknown = [];
                 foreach ($group as $g) {
+                    $unknown    += $g['unknown'];
                     $include    += $g['include'];
                     $unsureKeys += $g['unsure'];
                 }
@@ -519,6 +569,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $row['items']  = $matched;
                 $row['unsure'] = $unsure;
+                $row['unknown'] = array_map('strval', array_keys($unknown));
 
                 if (empty($itemKeys)) {
                     $row['status'] = 'error';
@@ -599,6 +650,12 @@ renderNav('delivery');
                   <div style="font-size:.78rem; color:#806000; margin-top:4px;">
                     ⚠ Ambiguous marks — verify against the paper form:
                     <strong><?= htmlspecialchars(implode(', ', $r['unsure'])) ?></strong>
+                  </div>
+                <?php endif; ?>
+                <?php if (!empty($r['unknown'])): ?>
+                  <div style="font-size:.78rem; color:#a02020; margin-top:4px;">
+                    ⚠ Marks the AI could not match to a menu item, NOT added to the order — check the paper form:
+                    <strong><?= htmlspecialchars(implode(', ', $r['unknown'])) ?></strong>
                   </div>
                 <?php endif; ?>
               </td>

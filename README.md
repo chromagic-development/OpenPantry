@@ -266,7 +266,7 @@ server only.
 - **Field-level encryption.** PII security and privacy is paramount.
   Sensitive columns are encrypted at rest with libsodium (`crypto.php`):
   **every `settings` value** (the hashed `admin_password` /
-  `supervisor_password` and a migration flag excepted) and delivery clients' `address` / `city` / `phone`. The
+  `supervisor_password` and a migration flag excepted) and delivery clients' `address` / `city` / `phone` / `alt_phone` / `notes`. The
   32-byte key lives in `encryption_key.php`, generated on first use.
 
   > ⚠️ **Back up `encryption_key.php` and keep it out of version control.**

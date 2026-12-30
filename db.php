@@ -53,6 +53,7 @@ function getDB(): PDO {
     migrateAddInventoryDeliverable($db);
     migrateAddDeliveryClientVolunteer($db);
     migrateAddDeliveryClientOrderAhead($db);
+    migrateAddDeliveryClientContact($db);
     migrateDeliveryVolunteers($db);
     migrateAddInventoryRestockSource($db);
     migrateAddInventoryCountPerCase($db);
@@ -324,6 +325,21 @@ function migrateAddDeliveryClientOrderAhead(PDO $db): void {
         if (($c['name'] ?? '') === 'orderahead') return;
     }
     $db->exec("ALTER TABLE delivery_clients ADD COLUMN orderahead INTEGER NOT NULL DEFAULT 0");
+}
+
+// Adds delivery_clients.alt_phone and .notes (default ''), entered on client.php
+// and printed on the Delivery Order Form and Packing & Delivery List. Both are encrypted at rest like phone;
+// they never held plaintext, so there is nothing older to encrypt.
+function migrateAddDeliveryClientContact(PDO $db): void {
+    $have = [];
+    foreach ($db->query("PRAGMA table_info(delivery_clients)")->fetchAll(PDO::FETCH_ASSOC) as $c) {
+        $have[$c['name'] ?? ''] = true;
+    }
+    foreach (['alt_phone', 'notes'] as $col) {
+        if (!isset($have[$col])) {
+            $db->exec("ALTER TABLE delivery_clients ADD COLUMN $col TEXT NOT NULL DEFAULT ''");
+        }
+    }
 }
 
 // Adds orders.station (default '') so concurrent scanning stations can each

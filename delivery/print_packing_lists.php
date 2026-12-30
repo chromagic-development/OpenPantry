@@ -29,7 +29,7 @@ $validGroups = deliveryGroups();
 $group       = (string)($_GET['group'] ?? 'all');
 $groupFilter = in_array($group, $validGroups, true) ? $group : 'all';
 
-$sql = "SELECT id, name, adults, children, grp, address, city, phone
+$sql = "SELECT id, name, adults, children, grp, address, city, phone, alt_phone, notes
           FROM delivery_clients
          WHERE enabled = 1 AND orderahead = 0 AND delivered_at IS NOT NULL";
 $params = [];
@@ -100,9 +100,9 @@ function fmtAmount(array $s, array $lbPerEach): string {
     if (($s['kind'] ?? '') === 'produce' && $s['weight_lbs'] !== null) {
         return deliveryWeightLabel((float)$s['weight_lbs'],
                                    $lbPerEach[strtolower($s['generic_name'])] ?? 0.0,
-                                   true); // "9 each or 3 lb"
+                                   true); // "9 count or 3 lb"
     }
-    return (int)$s['quantity'] . ' each';
+    return (int)$s['quantity'] . ' count';
 }
 
 $sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.php), not today
@@ -166,6 +166,9 @@ $sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.ph
     margin: 10px 0 14px; font-size: 11pt;
     display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 18px;
   }
+  .client-info > div { overflow-wrap: anywhere; }
+  /* The note takes the full width of the card and keeps its line breaks. */
+  .client-info .notes { grid-column: 1 / -1; white-space: pre-line; }
   .client-info .lbl {
     font-size: 9pt; color: #555; text-transform: uppercase;
     letter-spacing: .5px; margin-right: 4px;
@@ -191,7 +194,7 @@ $sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.ph
     font-size: 11pt; font-weight: 800; text-transform: uppercase; letter-spacing: .5px;
   }
   table.items tr.cat-row .cont { font-weight: 400; text-transform: none; letter-spacing: 0; }
-  /* As wide as its widest amount ("38 each or 12.5 lb"), on one line; the
+  /* As wide as its widest amount ("38 count or 12.5 lb"), on one line; the
      item name takes the rest and wraps. */
   table.items td.amt { width: 1%; font-weight: 700; white-space: nowrap; }
   .cb-box {
@@ -297,11 +300,13 @@ $sheetDate = deliverySheetDate(); // the coming delivery day ("For" on client.ph
         <div><span class="lbl">Name:</span><?= htmlspecialchars($c['name']) ?></div>
         <div><span class="lbl">Phone:</span><?= htmlspecialchars($c['phone']) ?></div>
         <div><span class="lbl">Address:</span><?= htmlspecialchars($c['address']) ?></div>
+        <div><span class="lbl">Alt Phone:</span><?= htmlspecialchars($c['alt_phone']) ?></div>
         <div><span class="lbl">City:</span><?= htmlspecialchars($c['city']) ?></div>
         <div><span class="lbl">Household:</span>
           <?= (int)$c['adults'] ?> adult<?= (int)$c['adults'] === 1 ? '' : 's' ?>,
           <?= (int)$c['children'] ?> child<?= (int)$c['children'] === 1 ? '' : 'ren' ?>
         </div>
+        <div class="notes"><span class="lbl">Notes:</span><?= htmlspecialchars($c['notes']) ?></div>
       </div>
 
       <?php if (empty($scans)): ?>

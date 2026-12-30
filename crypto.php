@@ -4,7 +4,7 @@
 // Encrypts at rest:
 //   settings:         EVERY value except the FS_UNENCRYPTED_SETTINGS
 //                     exemptions below (admin_password is hashed instead)
-//   delivery_clients: address, city, phone
+//   delivery_clients: address, city, phone, alt_phone, notes
 //
 // admin_password is NOT encrypted — it is one-way HASHED (password_hash) so
 // even the running app can't recover the plaintext. See fpHashAdminPassword()
@@ -177,9 +177,9 @@ function fsMaybeEncrypt(string $v): string {
 
 // Decrypt the encrypted columns of a delivery_clients row. Only keys that are
 // actually present in the row are touched, so it's safe for partial SELECTs
-// (e.g. print_menus.php selects only `phone`).
+// (e.g. print_menus.php never selects the address).
 function fsDecryptClientFields(array $row): array {
-    foreach (['address', 'city', 'phone'] as $f) {
+    foreach (['address', 'city', 'phone', 'alt_phone', 'notes'] as $f) {
         if (isset($row[$f])) $row[$f] = fsDecrypt((string)$row[$f]);
     }
     return $row;
