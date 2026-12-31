@@ -204,6 +204,7 @@ function renderNav(string $active = ''): void {
             ['key' => 'orders',  'label' => 'Orders Listing', 'href' => $p . 'reports/orders_listing_report/'],
             ['key' => 'usage',   'label' => 'Item Usage',     'href' => $p . 'reports/usage_report/'],
             ['key' => 'volume',  'label' => 'Daily Volume',   'href' => $p . 'reports/volume_report/'],
+            ['key' => 'item_average', 'label' => 'Item Average', 'href' => $p . 'reports/item_average_report/'],
             ['key' => 'basket',  'label' => 'Basket Size',    'href' => $p . 'reports/basket_report/'],
             ['key' => 'traffic', 'label' => 'Client Traffic', 'href' => $p . 'reports/traffic_report/'],
             ['key' => 'impact',  'label' => 'Impact',         'href' => $p . 'reports/impact_report/'],

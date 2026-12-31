@@ -629,10 +629,10 @@ function calcAmount(p, adults, children) {
     return { value: 1, text: '1 per delivery' };
   }
   if (p.getAttribute('data-by-weight') === '1') {
-    var people = Math.max(1, adults + children);
+    var people = Math.max(1, adults + children / 2); // a child counts as half
     var w = Math.round(factor * people * 100) / 100;
     if (w <= 0) w = factor;
-    return { value: w, text: fmtNum(factor) + ' lb × ' + people + ' ' + (people === 1 ? 'person' : 'people') + ' = ' + fmtNum(w) + ' lb' };
+    return { value: w, text: fmtNum(factor) + ' lb × family size ' + fmtNum(people) + ' = ' + fmtNum(w) + ' lb' };
   }
   var useA = p.getAttribute('data-use-adults') === '1';
   var useC = p.getAttribute('data-use-children') === '1';

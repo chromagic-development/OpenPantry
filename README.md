@@ -144,6 +144,12 @@ All of these draw from the same inventory pool:
   marking delivery/event orders.
 - **Item Usage** — per-item totals over a date range.
 - **Daily Volume** — orders and scans per day.
+- **Item Average** — average quantity / weight of each item per in-pantry cart
+  that had it, and the average household (from counter requests) over the same
+  dates. **Set Family Factors** saves the matching Family Factor for the ticked
+  order-form items (administrator only): average ÷ family size by weight, a
+  child counting as half; by count, the factor whose rounded-up amounts average
+  closest to what the carts held.
 - **Basket Size** — distribution of items-per-order for in-pantry trips
   (evidence on whether unrationed access leads to larger baskets over time).
 - **Client Traffic** — average client orders (from `picklist.db`) per half

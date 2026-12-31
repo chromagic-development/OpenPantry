@@ -860,13 +860,14 @@ function deliveryCategoryByName(PDO $foodscanDb, ?PDO $picklistDb): array {
 // decrement for lb-unit inventory" for inventory-only selections.
 function deliveryItemQuantity(array $item, int $adults, int $children, float $familySize): array {
     // lb-unit config items are delivered BY WEIGHT, not by count. The weight in
-    // pounds = family_factor × (adults + children); inventory (also kept in lb)
+    // pounds = family_factor × (adults + children ÷ 2): a child counts as half a
+    // person, as in $familySize, but without its cap of 5. Inventory (also kept in lb)
     // is drawn down by that same weight, and the packing list shows it as lbs.
     if (!empty($item['has_factor']) && ($item['unit'] ?? 'each') === 'lb') {
         $factor = (float)($item['family_factor'] ?? 1.0);
         if ($factor <= 0) $factor = 1.0;
-        $people = max(1, $adults + $children);
-        $weight = round($factor * $people, 2);
+        $people = max(1, $adults + $children / 2);
+        $weight = round($factor * $people * 100) / 100; // same rounding as calcAmount() in index.php
         if ($weight <= 0) $weight = $factor;
         return ['by_weight' => true, 'weight_lbs' => $weight, 'decrement' => true];
     }
